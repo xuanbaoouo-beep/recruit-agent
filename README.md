@@ -43,7 +43,6 @@ recruit-agent/
 ├── agent_with_tools.py       # 工具菜单、Agent 循环、重试、截断、成本、流式
 ├── agent_server.py           # 服务：鉴权、限流、异步任务、SSE、日志
 ├── session_store.py          # 会话落库（建表 / 读 / 写）
-├── view_db.py                # 命令行查看数据库
 ├── screening_agent.py        # 简历筛选 + write_log
 ├── init_db.py                # 把 resumes.json 导入 SQLite
 ├── call_api.py               # 调用 /ask 的客户端示例

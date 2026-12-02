@@ -831,7 +831,6 @@ recruit-agent/
 ├── agent_with_tools.py   # 核心：工具菜单 + 循环 + 重试 + 截断 + 成本 + 流式
 ├── agent_server.py       # 服务：/ask、/tasks、/ask/stream、鉴权、限流、日志
 ├── session_store.py      # 会话落库（SQLite 建表 / 读 / 写）
-├── view_db.py            # 命令行查看数据库内容
 ├── call_api.py           # 调用接口的客户端示例
 ├── init_db.py            # 第9周：把 JSON 导入 SQLite
 ├── web/
