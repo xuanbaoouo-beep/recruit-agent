@@ -111,15 +111,58 @@
       return div;
     }
 
-    async function askAgent(text) {
-      const resp = await fetch("/ask", {
+    // 令牌从地址栏取：http://localhost:8080/chat?token=你的token
+    // 注意：这是演示写法。正式产品绝不能把 token 放在前端，
+    // 因为浏览器里任何人按 F12 都能看到；正式做法是登录态或后端代理。
+    const TOKEN = new URLSearchParams(location.search).get("token") || "";
+
+    // 流式提问：模型每吐几个字，就通过 onChunk 把"到目前为止的全文"交给页面
+    async function askAgentStream(text, onChunk) {
+      const headers = { "Content-Type": "application/json" };
+      if (TOKEN) {
+        headers["Authorization"] = "Bearer " + TOKEN;
+      }
+
+      const resp = await fetch("/ask/stream", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: headers,
         body: JSON.stringify({ session_id: sid, question: text }),
       });
       if (!resp.ok) return "服务出错了，状态码 " + resp.status;
-      const data = await resp.json();
-      return data.answer;
+
+      // fetch 返回的 body 是一根可读的流，拿 reader 一勺一勺舀
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+
+      let buffer = "";   // 暂存还没凑成一条完整消息的碎片
+      let answer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        // stream: true 表示"这可能只是个半个汉字"，等后面的字节补齐再解，
+        // 否则中文会被切成乱码
+        buffer += decoder.decode(value, { stream: true });
+
+        // SSE 用空行分隔消息。最后一段可能不完整，先留在 buffer 里等下一轮
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop();
+
+        for (const part of parts) {
+          const line = part.trim();
+          if (!line.startsWith("data: ")) continue;
+
+          const event = JSON.parse(line.slice(6));   // 去掉开头的 "data: "
+          if (event.type === "content") {
+            answer += event.text;
+            onChunk(answer);        // 立刻刷新气泡，这就是"字一个个冒出来"
+          } else if (event.type === "error") {
+            return "出错了：" + event.message;
+          }
+        }
+      }
+      return answer;
     }
 
     btn.addEventListener("click", async () => {
@@ -128,9 +171,15 @@
       addMessage(text, "me");
       input.value = "";
       btn.disabled = true;
-      const bubble = addMessage("思考中……", "bot");
+
+      // 先放一个空气泡，之后往里追加字
+      const bubble = addMessage("", "bot");
       try {
-        bubble.textContent = await askAgent(text);
+        const finalText = await askAgentStream(text, (partial) => {
+          bubble.textContent = partial;      // 每收到一段就重绘
+          box.scrollTop = box.scrollHeight;  // 跟着滚到底
+        });
+        bubble.textContent = finalText;
       } catch (e) {
         bubble.textContent = "连不上服务，确认 uvicorn 窗口还开着";
       }

@@ -1,11 +1,18 @@
-import requests
+import os
 
-URL = "http://localhost:8000/ask"
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+
+URL = "http://localhost:8080/ask"
+TOKEN = os.getenv("SERVICE_TOKEN", "")
 
 
 def ask(session_id, question):
     resp = requests.post(
         URL,
+        headers={"Authorization": f"Bearer {TOKEN}"},
         json={"session_id": session_id, "question": question},
         timeout=60,
     )

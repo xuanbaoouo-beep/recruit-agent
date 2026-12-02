@@ -8,8 +8,6 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-from interview_questions import make_questions
-
 load_dotenv()
 
 URL = "https://api.deepseek.com/chat/completions"
@@ -31,6 +29,31 @@ def write_log(text):
     log_file = LOG_DIR / f"{now.strftime('%Y-%m-%d')}.log"
     with open(log_file, "a", encoding="utf-8") as f:
         f.write(f"[{now.strftime('%H:%M:%S')}] {text}\n")
+
+
+def write_event(event, **fields):
+    """
+    写一条结构化日志：一行一个 JSON。
+
+    和 write_log 的区别：
+      write_log 写的是"给人看的句子"，想统计得写正则去抠；
+      这里每行是一个完整的 JSON 对象，字段固定，机器可以直接读。
+      比如统计今天平均耗时：逐行解析、取 seconds 求平均，不用猜格式。
+
+    **fields 的写法叫"收集关键字参数"：
+      write_event("ask_ok", req_id="a1", cost=0.01)
+      会自动把 req_id、cost 打包成一个字典 {"req_id": "a1", "cost": 0.01}。
+      好处是以后每加一个指标，只多写一个 key=value，不用改函数签名。
+
+    event 单独当第一个参数，是因为它回答"这条日志是什么事"，
+    是读日志时最先要找的信息。
+    """
+    record = {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "event": event,
+        **fields,
+    }
+    write_log(json.dumps(record, ensure_ascii=False))
 
 
 def resume_to_text(r):
@@ -93,7 +116,6 @@ def main():
     total_output = 0
 
     results = []
-    interview_items = []
     for r in resumes:
         result, usage = screen_with_retry(r, jd)
         total_input += usage["prompt_tokens"]
@@ -105,14 +127,6 @@ def main():
         results.append({"name": r["name"], "match": result["match"], "reason": result["reason"]})
         print(f"{r['name']}：{label}（{result['reason']}）")
         write_log(f"{r['name']}：{label}（{result['reason']}）")
-
-        if result["match"]:
-            q_result, q_usage = make_questions(jd, resume_to_text(r))
-            total_input += q_usage["prompt_tokens"]
-            total_output += q_usage["completion_tokens"]
-            interview_items.append({"name": r["name"], "questions": q_result["questions"]})
-            print(f"  已为 {r['name']} 生成 {len(q_result['questions'])} 道面试题")
-            write_log(f"已为 {r['name']} 生成 {len(q_result['questions'])} 道面试题")
 
     results.sort(key=lambda x: x["match"], reverse=True)
 
@@ -127,14 +141,6 @@ def main():
         for item in results:
             writer.writerow([item["name"], item["match"], item["reason"]])
     print(f"已写入：{CSV_FILE}")
-
-    if interview_items:
-        today = datetime.now().strftime("%Y-%m-%d")
-        interview_file = BASE / "output" / f"interview_questions_{today}.json"
-        interview_file.write_text(
-            json.dumps(interview_items, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        print(f"已写入：{interview_file}")
 
     cost = total_input * INPUT_PRICE + total_output * OUTPUT_PRICE
     print(f"[成本] 输入 {total_input} tokens，输出 {total_output} tokens，约 {cost:.6f} 元")

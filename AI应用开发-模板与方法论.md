@@ -1,6 +1,6 @@
-# AI 应用开发：模板与方法论总结（第 1–10 周）
+# AI 应用开发：模板与方法论总结（第 1–14 周）
 
-> 项目：`recruit-agent`（简历筛选 + 面试题生成 + 工具调用 Agent + HTTP 服务 + 网页聊天界面）
+> 项目：`recruit-agent`（简历筛选 + 面试题生成 + 工具调用 Agent + HTTP 服务 + 网页聊天 + 鉴权限流 + 异步任务 + 流式输出 + Docker 部署）
 > 适用：调用大模型 API 做业务自动化。所有模板都来自你自己写过的代码，可直接复制改造。
 
 ---
@@ -12,15 +12,15 @@
 | 变量、list、dict、if、函数 | 所有逻辑 | 全部 |
 | 读文件 / 写文件 / JSON 互转 | 读简历、写结果 | `screening_agent.py` |
 | try / except + 重试 | 接口失败兜底 | `screening_agent.py` |
-| requests 发 HTTP 请求 | 调 DeepSeek | `ask_llm.py` |
+| requests 发 HTTP 请求 | 调 DeepSeek | `agent_with_tools.py` |
 | venv + 依赖锁版本 | 环境隔离 | `requirements.txt` |
 | sorted(key=lambda) | 匹配的排前面 | `screening_agent.py` |
 | 列表推导、join | 文本拼接 | 多个文件 |
-| 自己写模块 + import | 出题复用 | `chat_cli.py` ← `interview_questions.py` |
+| 自己写模块 + import | 服务层复用工具层 | `agent_server.py` ← `agent_with_tools.py` |
 | datetime + 追加写日志 | 运行记录 | `screening_agent.py` |
-| messages 多轮对话 + 上下文裁剪 | 招聘助手追问 | `chat_cli.py` |
-| 参数默认值 | 出题函数两用 | `interview_questions.py` |
-| 切片 `[-6:]` | 控制上下文长度 | `chat_cli.py` |
+| messages 多轮对话 + 上下文裁剪 | 招聘助手追问 | `agent_server.py` |
+| 参数默认值 | 模型名、轮数、价格都有兜底 | `agent_with_tools.py` |
+| 切片 `[-N:]` | 控制上下文长度 | `agent_server.py` |
 | 工具调用（`tools` / `tool_calls`） | 模型自己选工具查数据 | `agent_with_tools.py` |
 | Agent 循环 + 跨轮共享历史 | 追问式招聘助手 | `agent_with_tools.py` |
 | FastAPI 起服务 + 自动文档 | 让别人调你的接口 | `agent_server.py` |
@@ -33,6 +33,16 @@
 | HTML / CSS / JS + `fetch` | 网页对话框 | `web/chat.html` |
 | `localStorage` 存会话号 | 每人一条独立对话 | `web/chat.html` |
 | `--host 0.0.0.0` 局域网访问 | 手机调你的服务 | 启动命令 |
+| 分级重试（4xx 不重试 / 5xx 退避） | 模型接口容错 | `ask` |
+| 工具结果两层截断 | 防止撑爆上下文 | `clip_result` |
+| pytest 单元测试 | 9 个用例锁住行为 | `tests/` |
+| 会话落库（SQLite 存 messages） | 重启不丢历史 | `session_store.py` |
+| 配置外置到 `.env` | 改参数不用改代码 | 全局 |
+| request_id + 结构化 JSON 日志 | 并发时能追到"这一次" | `agent_server.py` |
+| Bearer 鉴权 + 滑动窗口限流 | 防裸接口被刷 | `agent_server.py` |
+| 异步任务 + 轮询 | 长任务不占着连接 | `/tasks` |
+| SSE 流式输出 | 首字延迟决定体验 | `/ask/stream` |
+| Docker 镜像 + 容器 | 换台机器也能跑 | `Dockerfile` |
 
 ---
 
@@ -50,7 +60,7 @@
 
 **一句话记住：规则放 system，数据放 user，结果从 `choices` 里挖。**
 
-你三个脚本（`ask_llm.py`、`screening_agent.py`、`interview_questions.py`）本质是同一段代码，只换了 prompt 和 JSON 格式。
+`ask()`、`ask_json()`、`screening_agent.py` 里的筛选用的是同一段骨架，只换了 prompt 和 JSON 格式。
 
 ---
 
@@ -486,6 +496,249 @@ if (!sid) { sid = "web-" + Math.random().toString(36).slice(2, 8); localStorage.
 - 查本机 IP：`Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceAlias, IPAddress`
 - 打不开先看防火墙入站规则，再看是不是校园网的"客户端隔离"
 
+### 模板 25：分级重试（不是所有失败都值得重试）
+
+```python
+RETRY_TIMES = 3       # 最多尝试 3 次（含第一次）
+RETRY_BASE = 2        # 退避基数：1s → 2s → 4s
+
+for attempt in range(1, RETRY_TIMES + 1):
+    try:
+        resp = requests.post(URL, headers=..., json=body, timeout=60)
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"], resp.json().get("usage", {})
+    except requests.HTTPError as e:
+        status = e.response.status_code if e.response is not None else 0
+        if 400 <= status < 500:
+            raise                       # 400/401/402：自己的错，重试纯烧钱
+    except (requests.Timeout, requests.ConnectionError):
+        pass                            # 超时、断网：临时故障，值得再试
+    if attempt < RETRY_TIMES:
+        time.sleep(RETRY_BASE ** (attempt - 1))
+raise RuntimeError(f"模型接口连续 {RETRY_TIMES} 次失败")
+```
+
+三条铁律：
+1. **4xx 立刻失败**（参数错、key 错、余额不足，重试一万次也一样）
+2. 超时 / 连接错 / 5xx / 429 才重试，间隔指数增长
+3. 重试次数必须有上限，最后抛一个明确的异常交给上层
+
+### 模板 26：工具结果两层截断
+
+```python
+LIST_LIMIT = 20             # 列表最多回传几条
+TOOL_RESULT_LIMIT = 2000    # 整个结果最多多少字符
+
+def clip_result(result):
+    if isinstance(result, dict):
+        for key, value in result.items():
+            if isinstance(value, list) and len(value) > LIST_LIMIT:
+                result = {**result, key: value[:LIST_LIMIT],
+                          "truncated": f"{key} 共 {len(value)} 条，只返回前 {LIST_LIMIT} 条"}
+                break
+    text = json.dumps(result, ensure_ascii=False)
+    if len(text) <= TOOL_RESULT_LIMIT:
+        return text
+    return text[:TOOL_RESULT_LIMIT] + f"……（已截断，原始共 {len(text)} 字符）"
+```
+
+要点：**按条截 + 按字符兜底**两层；截完必须用 `truncated` 告诉模型"还有更多"，否则它会把"只有 20 个"当成事实回答。
+
+### 模板 27：pytest 单元测试
+
+```python
+# tests/test_clip_result.py
+import json
+from agent_with_tools import clip_result
+
+
+def test_long_list_is_clipped():
+    names = [f"候选人{i}" for i in range(25)]
+    data = json.loads(clip_result({"names": names}))
+    assert len(data["names"]) == 20
+    assert "truncated" in data
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -v
+```
+
+要点：
+- 文件名和函数名都以 `test_` 开头，pytest 才会自动发现
+- `assert 条件` 不成立就当场失败，并打印实际值
+- 用 `-m pytest` 启动，才会把当前目录加进搜索路径，`from agent_with_tools import ...` 才找得到
+- 断言"行为"（截到 20 条、有提示字段），而不是断言一句可能改文案的字符串
+
+### 模板 28：会话落库（SQLite 存 messages）
+
+```python
+def init_db():
+    conn = _connect()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            messages   TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""")
+    conn.commit()
+    conn.close()
+
+
+def load(session_id, default_messages):
+    rows = query("SELECT messages FROM sessions WHERE session_id = ?", (session_id,))
+    return default_messages if not rows else json.loads(rows[0]["messages"])
+
+
+def save(session_id, messages):
+    conn = _connect()
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (session_id, messages, updated_at) VALUES (?, ?, ?)",
+        (session_id, json.dumps(messages, ensure_ascii=False),
+         datetime.now().isoformat(timespec="seconds")),
+    )
+    conn.commit()
+    conn.close()
+```
+
+取舍：把整个 `messages` 存成一列 JSON，读写最简单；代价是没法按内容查询、单条更新。需要做分析时再同步到数仓。
+
+### 模板 29：鉴权 + 限流
+
+```python
+def check_token(authorization: str = Header(default="")):
+    expected = os.getenv("SERVICE_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=500, detail="服务端未配置 SERVICE_TOKEN")
+    if authorization != f"Bearer {expected}":
+        raise HTTPException(status_code=401, detail="无效或缺失的访问令牌")
+
+
+_hits = {}          # 每个会话最近一分钟的请求时间
+
+def check_rate_limit(session_id):
+    now = time.time()
+    hits = [t for t in _hits.get(session_id, []) if now - t < 60]   # 滑动窗口
+    if len(hits) >= RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="请求太频繁，请稍后再试")
+    hits.append(now)
+    _hits[session_id] = hits
+```
+
+四条铁律：
+1. 没配置 token 时**拒绝服务**，绝不能"默认放行"
+2. 校验失败用 401，太频繁用 429，别混
+3. 限流用滑动窗口（只看最近 60 秒），不要用整点清零
+4. 内存记账重启清零、多进程不共享，正式环境换 Redis
+
+### 模板 30：异步任务 + 轮询
+
+```python
+TASKS = {}
+
+@app.post("/tasks", status_code=202)
+def create_task(payload: AskRequest, background_tasks: BackgroundTasks):
+    task_id = uuid.uuid4().hex[:8]
+    TASKS[task_id] = {"status": "pending", "result": None}
+    background_tasks.add_task(_run_agent_task, task_id, payload)   # 丢到后台
+    return {"task_id": task_id, "status": "pending"}               # 立刻返回
+
+
+@app.get("/tasks/{task_id}")
+def get_task(task_id: str):
+    task = TASKS.get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"task_id": task_id, **task}
+```
+
+要点：
+- **202 Accepted** = 已收下、未完成，不是 200
+- 客户端拿任务号，隔 1 秒轮询一次，直到 `done` / `error`
+- 任务表在内存，重启就丢；正式环境换队列 + 数据库
+
+### 模板 31：SSE 流式输出
+
+后端：
+
+```python
+def ask_stream(messages):
+    resp = requests.post(
+        URL,
+        headers={"Authorization": f"Bearer {key}"},
+        json={"model": MODEL, "messages": messages, "tools": TOOLS, "stream": True},
+        stream=True,        # 不一次性读完，来一段收一段
+        timeout=60,
+    )
+    resp.raise_for_status()
+    for raw in resp.iter_lines():
+        line = raw.decode("utf-8")
+        if not line.startswith("data: "):
+            continue
+        data = line[6:]
+        if data == "[DONE]":
+            break
+        delta = json.loads(data)["choices"][0]["delta"]
+        if delta.get("content"):
+            yield delta["content"]          # 吐一段，前端立刻收到
+
+
+@app.post("/ask/stream")
+def ask_stream_endpoint(payload: AskRequest):
+    def gen():
+        for text in ask_stream(to_send):
+            yield f"data: {json.dumps({'type': 'content', 'text': text}, ensure_ascii=False)}\n\n"
+    return StreamingResponse(gen(), media_type="text/event-stream")
+```
+
+前端：
+
+```javascript
+const reader = resp.body.getReader();
+const decoder = new TextDecoder("utf-8");
+let buffer = "";
+while (true) {
+  const { done, value } = await reader.read();
+  if (done) break;
+  buffer += decoder.decode(value, { stream: true });   // 半个汉字先攒着
+  const parts = buffer.split("\n\n");                  // SSE 用空行分隔
+  buffer = parts.pop();                                // 最后一段可能不完整
+  for (const part of parts) {
+    if (!part.startsWith("data: ")) continue;
+    const evt = JSON.parse(part.slice(6));
+    if (evt.type === "content") bubble.textContent += evt.text;   // 追加，不是覆盖
+  }
+}
+```
+
+坑：流式下 `tool_calls` 是**碎片**（名字一段、参数一段），必须按 `index` 拼回完整对象，并且每个元素都要补 `"type": "function"`，否则下一轮回传历史直接 422。
+
+### 模板 32：Docker 打包
+
+```dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+COPY . .
+EXPOSE 8080
+CMD ["uvicorn", "agent_server:app", "--host", "0.0.0.0", "--port", "8080"]
+```
+
+```powershell
+docker build -t recruit-agent .
+docker run -d --name recruit-agent -p 8081:8080 --env-file .env -e DEEPSEEK_API_KEY=$env:DEEPSEEK_API_KEY recruit-agent
+docker logs recruit-agent --tail 50
+```
+
+五条铁律：
+1. `.env` 必须写进 `.dockerignore`——**密钥不进镜像**
+2. 依赖先装、代码后拷，改代码时不用重装依赖
+3. 容器里必须 `--host 0.0.0.0`，写 `127.0.0.1` 外面永远连不上
+4. `-p 宿主机:容器`，容器内部端口不变
+5. 容器删了数据就没了，要留存就 `-v "${PWD}\data:/app/data"`
+
 ---
 
 ## 四、方法论：拿到一个新需求，按这 6 步做
@@ -543,6 +796,14 @@ if (!sid) { sid = "web-" + Math.random().toString(36).slice(2, 8); localStorage.
 | 用 `addEventListener` 却起 `127.0.0.1` | 手机连不上 | 启动加 `--host 0.0.0.0` + 放行防火墙 |
 | JS 写了 `async` 忘 `await` | 拿到的是 Promise 对象不是结果 | 两者必须成对出现 |
 | 用 `innerHTML` 插入用户输入 | 脚本被当代码执行（XSS） | 用 `textContent` |
+| `os.getenv` 读出来直接当数字用 | `range("5")` 报 TypeError | 套 `int()` / `float()` |
+| 改完 `.env` 以为会自动生效 | 配置没变 | `--reload` 只监听 `.py`，改 `.env` 必须重启 |
+| 每次新会话多花一份 system token | 测试没红之前谁也发现不了 | `trim_messages` 先判断"装得下就原样返回" |
+| 流式拼回的 `tool_calls` 缺 `type` | 下一轮 422 `missing field 'type'` | 拼接时固定补 `"type": "function"` |
+| PowerShell 5 发中文给接口 | 模型收到一堆 `?` | 用网页或 Python `requests(json=...)` 测 |
+| PowerShell 5 收中文 JSON | 显示 `æ¨å¥½` 乱码 | 是解码问题不是数据坏，用 Python/浏览器看 |
+| `docker build` 拉镜像报 `text/html` | 基础镜像拉不下来 | 用本地已有镜像，或配置镜像加速器 |
+| 容器删了会话全没 | 数据只存在容器内部 | 运行时 `-v "${PWD}\data:/app/data"` 挂载 |
 
 ---
 
@@ -550,44 +811,50 @@ if (!sid) { sid = "web-" + Math.random().toString(36).slice(2, 8); localStorage.
 
 ```
 recruit-agent/
-├── .env                  # API key（不进仓库）
-├── .gitignore            # 忽略 .venv/ .env output/ logs/
+├── .env                  # API key / SERVICE_TOKEN / 模型与价格（不进仓库）
+├── .dockerignore         # 打包时排除 .env / .venv / logs 等
+├── .gitignore            # 忽略 .venv/ .env output/ logs/ *.db
 ├── requirements.txt      # 依赖锁版本
 ├── data/
 │   ├── resumes.json      # 5 份简历（原始数据）
-│   ├── recruit.db        # SQLite 数据库（不进仓库，用 init_db.py 生成）
+│   ├── recruit.db        # SQLite：candidates + sessions（不进仓库）
 │   └── jd.txt            # 岗位要求
 ├── output/               # 运行产物（不进仓库）
 │   ├── screening_result.json / .csv
 │   └── interview_questions_日期.json
 ├── logs/                 # 每天一个日志文件（不进仓库）
-├── ask_llm.py            # 第2周：最小调用
-├── screening_agent.py    # 项目1：筛选 + 重试 + 成本 + 日志 + 出题
-├── interview_questions.py# 项目2：JD → 面试题
-├── chat_cli.py           # 第5周：多轮对话 + 背景注入 + 上下文裁剪
-├── tool_calling_intro.py # 第6周：只看模型怎么"点单"
-├── agent_with_tools.py   # 第6周：工具菜单 + 执行 + 循环 + 多轮
-├── agent_server.py       # 第7周：FastAPI 服务（/ask + 校验 + 日志 + 会话记忆）
-├── call_api.py           # 第7周：调用 /ask 的客户端示例
+├── tests/
+│   ├── test_clip_result.py      # 截断逻辑
+│   ├── test_run_tool.py         # 工具分派与容错
+│   └── test_trim_messages.py    # 上下文裁剪
+├── screening_agent.py    # 项目1：筛选 + 重试 + 成本 + 日志 + write_log
+├── agent_with_tools.py   # 核心：工具菜单 + 循环 + 重试 + 截断 + 成本 + 流式
+├── agent_server.py       # 服务：/ask、/tasks、/ask/stream、鉴权、限流、日志
+├── session_store.py      # 会话落库（SQLite 建表 / 读 / 写）
+├── view_db.py            # 命令行查看数据库内容
+├── call_api.py           # 调用接口的客户端示例
 ├── init_db.py            # 第9周：把 JSON 导入 SQLite
 ├── web/
-│   └── chat.html         # 第10周：网页聊天界面（HTML/CSS/JS + fetch）
-└── README.md             # 第8周：项目说明（怎么跑、设计取舍、已知限制）
+│   └── chat.html         # 网页聊天（流式渲染 + localStorage + 新对话）
+├── Dockerfile            # 镜像构建
+├── 学习路线图.md          # 阶段 0–E 的清单与验收标准
+├── AI应用开发-模板与方法论.md
+└── README.md             # 怎么跑、设计取舍、已知限制
 ```
 
 ---
 
 ## 七、下一步
 
-前 10 周已完成：会调模型 → 会结构化输出 → 会多轮 → 会工具调用 → 会包服务 → 会写 README 并推 GitHub → 会做会话记忆 / 数据入库 / 网页界面 / 局域网访问。
+第 1–14 周已完成：会调模型 → 会结构化输出 → 会多轮 → 会工具调用 → 会包服务 → 会写 README 并推 GitHub → 会话落库 → 配置外置 → 单元测试 → 可观测日志 → 鉴权限流 → 异步任务 → 流式输出 → Docker 容器化。
 
 还差的（按性价比排序）：
 
-1. **公网部署**：买 VPS → `git clone` → `systemd` 或 Docker 常驻 → Nginx + 域名 + HTTPS
-2. **登录鉴权**：前端 session_id 不可信，要发 token 并在服务端校验
-3. **会话持久化**：内存柜子换 Redis / 数据库，重启不丢
-4. **成本与限流**：按用户累计 token、加超时与并发上限，防刷
-5. **流式输出**：`stream=True`，字一个个冒出来，体验从"等 3 秒"变"立刻有反应"
+1. **公网部署**：VPS → `git clone` → Docker 常驻 → Nginx + 域名 + HTTPS
+2. **会话与任务外置**：内存任务表换 Redis，SQLite 换 Postgres（多进程、多实例可用）
+3. **多租户鉴权**：一个调用方一把 key，可吊销、绑定额度
+4. **评测集**：20 条标准问答，改 prompt 前后自动跑分，防止"感觉变好了其实变差了"
+5. **可观测升级**：接入 OpenTelemetry / Prometheus，看 QPS、P95 延迟、错误率
 
 ---
 
@@ -608,3 +875,10 @@ recruit-agent/
 13. 查数据库用了 `?` 占位符吗？改了库之后跑过 `init_db.py` 吗？
 14. 前端是 `textContent` 还是 `innerHTML`？`async` 和 `await` 成对了吗？
 15. 只能在你自己电脑上访问，还是别的设备也能用？
+16. 配置项（模型、轮数、价格、限额）是写死在代码里，还是在 `.env` 里？读出来有转 `int` / `float` 吗？
+17. 会话存在内存还是数据库？服务重启后还在吗？
+18. 这次改动跑过 `pytest` 吗？新增的分支有测试覆盖吗？
+19. 日志能按 `request_id` 把一次请求的全过程串起来吗？是结构化 JSON 吗？
+20. 接口有鉴权吗？没配置 token 时是拒绝还是放行？有请求频率上限吗？
+21. 长任务走了一次 HTTP 还是异步任务 + 轮询？等待时前端有反馈吗？
+22. 镜像里有没有混进 `.env`、`.venv`、`logs`？容器删了数据会丢吗？

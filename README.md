@@ -1,26 +1,28 @@
 # 招聘自动化 Agent
 
-用大模型 API 把招聘里重复性的活自动化：读简历、按 JD 判断是否匹配、给匹配的人出面试题、支持追问对话，并把这些能力包装成 HTTP 接口和网页界面。
+用大模型 API 把招聘里重复性的活自动化：读简历、按 JD 判断是否匹配、按城市/年限筛人，并把能力包装成带鉴权、限流、流式输出的 HTTP 服务和网页界面。
 
 ## 功能
 
 | 功能 | 入口 | 说明 |
 |---|---|---|
-| 简历批量筛选 | `screening_agent.py` | 逐份判断是否匹配 JD，输出 JSON + CSV |
-| 面试题生成 | `interview_questions.py` | 根据 JD 和候选人简历生成 5 道面试题 |
-| 多轮对话助手 | `chat_cli.py` | 命令行聊天，注入筛选结果作为背景，裁剪上下文控制成本 |
-| 工具调用 Agent | `agent_with_tools.py` | 模型自己决定调哪个工具（查简历、列城市候选人、按条件筛选），工具内部查 SQLite |
-| HTTP 服务 | `agent_server.py` | FastAPI 暴露 `POST /ask`，带会话记忆、请求校验、异常兜底与日志 |
-| 网页聊天界面 | `web/chat.html` | 手机/电脑打开 `/chat` 即可对话，会话号存在浏览器本地 |
+| 简历批量筛选 | `screening_agent.py` | 逐份判断是否匹配 JD，输出 JSON + CSV，含重试与成本统计 |
+| 工具调用 Agent | `agent_with_tools.py` | 模型自己决定调哪个工具（查简历、列城市候选人、按条件筛选、匹配 JD），工具内部查 SQLite |
+| HTTP 服务 | `agent_server.py` | `/ask`、`/tasks`、`/ask/stream`，带鉴权、限流、会话落库、request_id 日志 |
+| 异步任务 | `POST /tasks` + `GET /tasks/{id}` | 提交后立刻返回任务号，再轮询结果 |
+| 流式输出 | `POST /ask/stream` | SSE，答案逐字返回，首字延迟大幅缩短 |
+| 网页聊天 | `web/chat.html` | 打开 `/chat?token=...` 即可对话，会话号存在浏览器本地 |
+| 容器化 | `Dockerfile` | 一条命令打包成镜像，换机器也能跑 |
 
 ## 技术栈
 
-- Python 3.13 + venv
+- Python 3.12+ + venv
 - DeepSeek `deepseek-chat`（OpenAI 兼容协议，用 `requests` 直接发 POST）
 - FastAPI + uvicorn + pydantic
-- SQLite（Python 内置 `sqlite3`）
-- 原生 HTML / CSS / JavaScript（`fetch`，无框架）
-- 依赖版本见 `requirements.txt`
+- SQLite（Python 内置 `sqlite3`）：候选人表 + 会话表
+- 原生 HTML / CSS / JavaScript（`fetch` + ReadableStream，无框架）
+- pytest（9 个用例）
+- Docker
 
 ## 目录结构
 
@@ -28,21 +30,27 @@
 recruit-agent/
 ├── data/
 │   ├── resumes.json          # 候选人数据（原始）
-│   ├── recruit.db            # SQLite 数据库（运行 init_db.py 生成，不进仓库）
+│   ├── recruit.db            # SQLite：candidates + sessions（不进仓库）
 │   └── jd.txt                # 岗位描述
-├── output/                   # 运行产物（JSON / CSV / 面试题）
-├── logs/                     # 每天一个日志文件
+├── output/                   # 筛选产物（JSON / CSV，不进仓库）
+├── logs/                     # 每天一个 JSON 日志文件（不进仓库）
+├── tests/
+│   ├── test_clip_result.py   # 工具结果截断
+│   ├── test_run_tool.py      # 工具分派与容错
+│   └── test_trim.py          # 上下文裁剪
 ├── web/
-│   └── chat.html             # 网页聊天界面
-├── ask_llm.py                # 最小调用示例
-├── screening_agent.py        # 简历筛选：重试、成本统计、日志
-├── interview_questions.py    # JD + 简历 → 面试题
-├── chat_cli.py               # 多轮对话 + 背景注入 + 上下文裁剪
-├── agent_with_tools.py       # 工具调用：菜单、执行、循环、查询 SQLite
-├── agent_server.py           # FastAPI 服务：/ask + 会话记忆 + 校验 + 日志
-├── call_api.py               # 调用 /ask 的客户端示例
+│   └── chat.html             # 网页聊天（流式渲染）
+├── agent_with_tools.py       # 工具菜单、Agent 循环、重试、截断、成本、流式
+├── agent_server.py           # 服务：鉴权、限流、异步任务、SSE、日志
+├── session_store.py          # 会话落库（建表 / 读 / 写）
+├── view_db.py                # 命令行查看数据库
+├── screening_agent.py        # 简历筛选 + write_log
 ├── init_db.py                # 把 resumes.json 导入 SQLite
+├── call_api.py               # 调用 /ask 的客户端示例
+├── Dockerfile
+├── .dockerignore
 ├── AI应用开发-模板与方法论.md  # 开发方法论、可复用模板、踩坑记录
+├── 学习路线图.md              # 阶段清单与验收标准
 └── requirements.txt
 ```
 
@@ -55,10 +63,17 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-2. 配置密钥。在项目根目录建 `.env`（已在 `.gitignore` 中，不会提交）：
+2. 配置 `.env`（已在 `.gitignore` 中，不会提交）
 
 ```
 DEEPSEEK_API_KEY=你的key
+SERVICE_TOKEN=demo-token-2026
+MODEL=deepseek-chat
+MAX_ROUNDS=5
+HISTORY_LIMIT=8
+RATE_LIMIT=10
+INPUT_PRICE=2
+OUTPUT_PRICE=8
 ```
 
 3. 初始化数据库（简历进 SQLite）
@@ -67,72 +82,96 @@ DEEPSEEK_API_KEY=你的key
 .\.venv\Scripts\python.exe init_db.py
 ```
 
-4. 运行脚本
+4. 启动服务（在 `recruit-agent` 目录下）
 
 ```powershell
-.\.venv\Scripts\python.exe screening_agent.py
-.\.venv\Scripts\python.exe chat_cli.py
-.\.venv\Scripts\python.exe agent_with_tools.py
-```
-
-5. 启动服务（在 `recruit-agent` 目录下）
-
-```powershell
-# 仅本机访问
-.\.venv\Scripts\python.exe -m uvicorn agent_server:app --reload --port 8000
+# 本机访问
+.\.venv\Scripts\python.exe -m uvicorn agent_server:app --port 8080
 
 # 局域网可访问（手机同 WiFi 也能用）
-.\.venv\Scripts\python.exe -m uvicorn agent_server:app --reload --host 0.0.0.0 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn agent_server:app --host 0.0.0.0 --port 8080
 ```
 
-- 网页聊天：`http://localhost:8000/chat`（手机用 `http://<本机IP>:8000/chat`）
-- 交互式文档：`http://localhost:8000/docs`
+- 网页聊天：`http://localhost:8080/chat?token=demo-token-2026`
+- 交互式文档：`http://localhost:8080/docs`
+
+> 改完 `.env` 必须手动重启服务：`--reload` 只监听 `.py` 文件，不监听 `.env`。
 
 ## 接口
 
-`POST /ask`
+所有接口都要带请求头：
 
-请求：
+```
+Authorization: Bearer <SERVICE_TOKEN>
+```
+
+| 接口 | 说明 | 返回 |
+|---|---|---|
+| `POST /ask` | 同步问答 | `200` + `{answer, session_id, cost, request_id}` |
+| `POST /tasks` | 提交异步任务 | `202` + `{task_id, status}` |
+| `GET /tasks/{id}` | 查询任务 | `200` + `{task_id, status, result}` |
+| `POST /ask/stream` | SSE 流式问答 | `text/event-stream` |
+| `GET /chat` | 网页界面 | HTML |
+
+请求体：
 
 ```json
 {"session_id": "u001", "question": "上海两年以上的有谁？"}
 ```
 
-响应：
+`session_id` 可省略（默认 `default`）；同一个值接着上一次对话，换一个值就是新会话。会话存在 SQLite 里，**服务重启不丢**。
 
-```json
-{"answer": "李四和赵六……", "session_id": "u001"}
-```
+状态码约定：
 
-`session_id` 可省略（默认 `default`），传同一个值就接着上一次的对话继续；换一个值就是新会话。网页端会自动生成独立 id 存在浏览器本地。
+| 码 | 含义 |
+|---|---|
+| 200 | 正常 |
+| 202 | 任务已接收，稍后轮询 |
+| 401 | 令牌缺失或错误 |
+| 404 | 任务不存在 |
+| 422 | 请求参数不合规（框架自动校验） |
+| 429 | 请求太频繁（默认每会话每分钟 10 次） |
+| 500 | 服务内部异常（细节写日志，对外只给提示语） |
 
-调用方式：
+## 运行测试
 
 ```powershell
-.\.venv\Scripts\python.exe call_api.py
+.\.venv\Scripts\python.exe -m pytest -v
 ```
 
-状态码约定：`200` 正常，`422` 请求参数不合规（框架自动校验），`500` 服务内部异常（细节写日志，对外只返回提示语）。
+## Docker
+
+```powershell
+docker build -t recruit-agent .
+docker run -d --name recruit-agent -p 8081:8080 `
+  --env-file .env -e DEEPSEEK_API_KEY=$env:DEEPSEEK_API_KEY `
+  -v "${PWD}\data:/app/data" recruit-agent
+```
+
+- `-p 8081:8080`：宿主机 8081 → 容器内 8080
+- 密钥运行时注入，`.env` 不进镜像（见 `.dockerignore`）
+- `-v` 挂载把数据库留在宿主机，删容器不丢会话
 
 ## 设计要点
 
-- **结构化输出**：筛选和出题都开 `response_format={"type": "json_object"}`，prompt 里写死字段名和类型，拿到结果必走 `json.loads`。
-- **失败兜底**：单条简历失败重试 3 次，仍失败给默认值，不让一份数据拖垮整批。
-- **成本核算**：累计 `prompt_tokens` / `completion_tokens`，按输入 2 元、输出 8 元每一百万 token 估算。
-- **上下文控制**：system 消息永不裁剪，只保留最近 6 条对话，避免越聊越贵。
-- **工具调用**：菜单写在 `TOOLS`，模型返回 `tool_calls` 后由代码执行，结果以 `role=tool` 回传，循环直到模型不再要工具；`MAX_ROUNDS` 防止死循环。
-- **可观测**：请求、失败、耗时都写 `logs/YYYY-MM-DD.log`，追加模式，一天一个文件。
-- **会话记忆**：服务端用 `SESSIONS` 字典按 `session_id` 存 `messages`，同一个 id 接着聊，不同 id 互不干扰。
-- **两套历史**：柜子里存全量，发给模型只带 system + 最近 8 条，兼顾"记得"和"不烧钱"。
-- **数据层**：简历从 JSON 迁到 SQLite，查询走参数化 `?` 占位符，避免全量读文件和 SQL 注入。
-- **前后端分离**：`/chat` 返回静态页面，页面用 `fetch` 调 `/ask`，纯原生实现，不引入框架。
+- **工具调用**：菜单写在 `TOOLS`，模型返回 `tool_calls` 后由 `run_tool` 执行，结果以 `role=tool` 回传，循环直到模型不再要工具；`MAX_ROUNDS` 防死循环。
+- **失败隔离**：工具内部异常一律转成 `{"error": ...}` 回给模型，让它自己改参数重试，不炸整个请求。
+- **分级重试**：4xx 立刻失败（重试无意义），超时/连接错/5xx 按 1s、2s、4s 退避，最多 3 次。
+- **结果截断**：列表超 20 条按条截、整体超 2000 字符按字符截，并附 `truncated` 提示，避免撑爆上下文。
+- **成本核算**：累计 `prompt_tokens` / `completion_tokens`，按 `.env` 里的单价折算，每次请求写日志并返回 `cost`。
+- **上下文控制**：`trim_messages` 取最近 `HISTORY_LIMIT` 条，并丢掉开头孤立的 `tool` 消息，保证 `tool_calls` 与 `tool` 配对不被切断。
+- **会话落库**：`sessions` 表按 `session_id` 存整段 `messages` JSON，`INSERT OR REPLACE`，重启后接着聊。
+- **鉴权**：`SERVICE_TOKEN` 从 `.env` 读，缺失时直接 500 而不是默认放行；校验失败 401。
+- **限流**：按会话做 60 秒滑动窗口，超限返回 429。
+- **可观测**：每个请求生成 `request_id`，日志一行一个 JSON（`ts` / `event` / `req_id` / 耗时 / token / 费用）。
+- **流式**：`stream=True` 逐块解析 SSE，前端用 `ReadableStream` 边收边渲染。
 
 ## 已知限制
 
-- 会话历史存在进程内存里，服务重启即清空，多进程间也不共享；生产环境应换成 Redis 或数据库。
-- 仅支持局域网访问，未做公网部署（域名 / HTTPS / 常驻进程）。
-- 没有登录鉴权，前端传来的 `session_id` 不可信，不能当身份凭证。
-- 没有按用户计费与限流，接口可被无限调用。
-- 未做流式输出，响应需等模型生成完毕才返回。
-- 日志按天拆分，未做轮转和归档。
+- 任务表存在进程内存里，重启丢失；多实例不共享。
+- 限流也为内存实现，重启清零，只适合单实例。
+- 鉴权是固定 token，不区分调用方、不能单独吊销；网页把 token 放在 URL 里，仅适合演示。
+- 流式模式下模型默认不返回 token 用量，日志里的 `cost` 为 0。
+- `match_candidate_to_jd` 内部还会调一次模型，这部分 token 未计入统计。
+- 未做公网部署（域名 / HTTPS / 常驻进程管理）。
 - 仅按文本与结构化字段筛选，未接入向量检索。
