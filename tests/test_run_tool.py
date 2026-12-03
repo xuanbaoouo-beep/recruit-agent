@@ -7,8 +7,6 @@ run_tool 的测试。
   这些分支恰恰是最容易写错、也最容易在线上悄悄炸的地方。
 """
 
-import sqlite3
-
 import pytest
 
 import agent_with_tools
@@ -16,42 +14,34 @@ from agent_with_tools import run_tool
 
 
 @pytest.fixture
-def temp_db(tmp_path, monkeypatch):
+def fake_db(monkeypatch):
     """
-    给每个用到它的用例准备一份"一次性"数据库。
+    用一个假的 query 替换真数据库访问。
 
-    为什么必须这样：
-      data/recruit.db 在 .gitignore 里，GitHub 上没有这个文件。
-      CI 里如果测试直接查真库，表都不存在，必然失败。
-      测试自己造数据、自己用临时目录，才能在哪台机器上都得到同样结果
-      —— 这就是"测试要自包含"的含义。
+    为什么不再造临时数据库：
+      换成 Postgres 后，单元测试要是真连库，CI 里就必须额外起一个数据库服务，
+      测试会变慢、还会受网络和密码影响。
+      而这几条用例要验的是"run_tool 分派对不对、出错兜不兜得住"，
+      根本不关心数据存在哪——所以把数据层换成假的，专心测逻辑。
 
-    tmp_path：pytest 自动给每个用例一个独立临时目录，跑完自动清理。
-    monkeypatch：临时把 agent_with_tools 模块里的 DB_FILE 换成这份临时库，
-                 用例结束自动还原，不会污染其他用例。
+    monkeypatch 把 agent_with_tools 模块里的 query 换掉，用例结束自动还原。
     """
-    db = tmp_path / "test.db"
-    conn = sqlite3.connect(db)
-    # 表结构和 init_db.py 保持一致，否则"测试过了、真实环境炸了"
-    conn.execute(
-        """
-        CREATE TABLE candidates (
-            name TEXT PRIMARY KEY,
-            degree TEXT,
-            years INTEGER,
-            address TEXT,
-            applied_at TEXT
-        )
-        """
-    )
-    conn.execute(
-        "INSERT INTO candidates VALUES ('张三', '本科', 3, '北京', '2026-01-01')"
-    )
-    conn.commit()
-    conn.close()
+    rows = [
+        {
+            "name": "张三",
+            "degree": "本科",
+            "years": 3,
+            "address": "北京",
+            "applied_at": "2026-01-01",
+        }
+    ]
 
-    monkeypatch.setattr(agent_with_tools, "DB_FILE", db)
-    return db
+    def fake_query(sql, params=()):
+        # 只模拟"按姓名查"这一种查询，够这个用例用就行
+        return [r for r in rows if r["name"] == params[0]]
+
+    monkeypatch.setattr(agent_with_tools, "query", fake_query)
+    return rows
 
 
 def test_unknown_tool_returns_error():
@@ -80,11 +70,11 @@ def test_missing_param_returns_error():
     assert "min_years" in result["error"]
 
 
-def test_get_candidate_returns_record(temp_db):
+def test_get_candidate_returns_record(fake_db):
     """正常路径也留一个：证明上面那些错误处理没有把好路径一起弄坏。
 
-    参数里写 temp_db，pytest 看到这个名字就会先执行上面的 fixture，
-    把临时库准备好再进这个函数——不需要手动调用。
+    参数里写 fake_db，pytest 会先执行上面的 fixture，
+    把假数据准备好再进这个函数。
     """
     result = run_tool("get_candidate", '{"name": "张三"}')
 

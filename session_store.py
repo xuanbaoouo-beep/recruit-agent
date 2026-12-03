@@ -1,88 +1,72 @@
 """
-会话存储：把每个 session_id 的 messages 存进 SQLite。
+会话存储：把每个 session_id 的 messages 存进 Postgres。
 
-为什么需要这个东西：
-  之前的 SESSIONS = {} 存在进程内存里，
-    - uvicorn 一重启，所有对话清零
-    - 将来开两个进程/两台机器，彼此看不到对方的会话
-  上线服务不能这样，历史必须落盘。
+设计取舍没变：整个 messages 列表序列化成一个 JSON 字符串存一列。
+  - 读写简单：一次一行，json.loads / json.dumps 就完事
+  - 缺点：无法按内容查询（比如"找出所有问过张三的会话"）
 
-设计取舍：为什么不把每条 message 拆成一行？
-  拆表的话要建 messages 表（session_id, role, content, tool_calls, ...），
-  字段会越来越复杂，而且每次都要"按顺序读回来"。
-  这里直接把整个 messages 列表序列化成一个 JSON 字符串，存在一列里：
-    - 读写简单：一次一行，json.loads / json.dumps 就完事
-    - 缺点：无法按内容查询（比如"找出所有问过张三的会话"）
-  企业里两种都用：会话整体读写用 JSON 列，需要分析时另外做同步到数仓。
+从 SQLite 迁过来的两个改动：
+  ① 连接改走 db.py 的连接池，占位符 ? → %s
+  ② INSERT OR REPLACE → INSERT ... ON CONFLICT DO UPDATE
 """
 
 import json
-import sqlite3
 from datetime import datetime
-from pathlib import Path
 
-DB_FILE = Path(__file__).parent / "data" / "recruit.db"
-
-
-def _connect():
-    """打开连接。单独抽出来，是为了三个函数用同一套配置，改一处就够。"""
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row      # 让查询结果能按列名取值 r["messages"]
-    return conn
+from db import execute, query
 
 
 def init_db():
     """
-    建表。用 IF NOT EXISTS，所以可以每次启动都调一次，重复调用不会报错。
-    这叫"幂等"——同一个操作执行多次，结果和执行一次一样。
+    建表。IF NOT EXISTS 保证服务每次启动都能安全调用。
+    类型说明：全部用 TEXT，updated_at 存 ISO 字符串，方便人直接看。
     """
-    conn = _connect()
-    conn.execute(
+    execute(
         """
         CREATE TABLE IF NOT EXISTS sessions (
-            session_id TEXT PRIMARY KEY,   -- 会话号，一个会话一行
-            messages   TEXT NOT NULL,      -- 整个 messages 列表的 JSON 字符串
-            updated_at TEXT NOT NULL       -- 最后更新时间，方便排查"这条会话多久没动了"
+            session_id TEXT PRIMARY KEY,
+            messages   TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         )
         """
     )
-    conn.commit()
-    conn.close()
 
 
 def load(session_id, default_messages):
-    """
-    读取会话历史。
-    没找到（第一次来）就返回 default_messages，由调用方决定新会话长什么样。
-    """
-    conn = _connect()
-    row = conn.execute(
-        "SELECT messages FROM sessions WHERE session_id = ?", (session_id,)
-    ).fetchone()
-    conn.close()
-
-    if row is None:
+    """读取会话历史；第一次来的会话没有行，就返回调用方给的默认 messages。"""
+    rows = query(
+        "SELECT messages FROM sessions WHERE session_id = %s", (session_id,)
+    )
+    if not rows:
         return default_messages
-    return json.loads(row["messages"])
+    return json.loads(rows[0]["messages"])
 
 
 def save(session_id, messages):
     """
     保存会话历史（整段覆盖）。
 
-    为什么用 INSERT OR REPLACE 而不是 UPDATE：
-      第一次来的会话还没有行，UPDATE 会改 0 行、什么也没存下。
-      INSERT OR REPLACE = "有就整行替换，没有就插入"，两种场景一句话搞定。
-      （它等于先 DELETE 再 INSERT，所以自增 id 会变，这里我们不用自增 id，没影响。）
+    ON CONFLICT (session_id)：撞主键冲突时走 DO UPDATE，否则正常插入。
+      - 第一次来的会话：没有冲突，直接 INSERT
+      - 老会话：冲突，改 messages 和 updated_at
+    EXCLUDED 是 Postgres 的特殊名字，代表"这次本来要插入的那一行"，
+    所以 EXCLUDED.messages 就是本次要写入的新内容。
+
+    为什么不用 SQLite 那种 INSERT OR REPLACE：
+      它等于先 DELETE 再 INSERT，行会被重建；一旦以后有别的表引用这个会话，
+      引用就断了。ON CONFLICT 是原地更新，不会断引用。
     """
-    conn = _connect()
-    conn.execute(
-        "INSERT OR REPLACE INTO sessions (session_id, messages, updated_at) VALUES (?, ?, ?)",
+    execute(
+        """
+        INSERT INTO sessions (session_id, messages, updated_at)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (session_id) DO UPDATE
+        SET messages = EXCLUDED.messages,
+            updated_at = EXCLUDED.updated_at
+        """,
         (
             session_id,
-            json.dumps(messages, ensure_ascii=False),   # ensure_ascii=False 保证中文可读
+            json.dumps(messages, ensure_ascii=False),
             datetime.now().isoformat(timespec="seconds"),
         ),
     )
-    conn.commit()       # 不 commit 等于没写
-    conn.close()

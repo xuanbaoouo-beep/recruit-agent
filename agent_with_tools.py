@@ -1,11 +1,13 @@
 import json
 import os
-import sqlite3
 import time
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
+
+# 查库统一走 db.py 的连接池，不再自己连 SQLite 文件
+from db import query
 
 load_dotenv()
 
@@ -18,7 +20,6 @@ URL = "https://api.deepseek.com/chat/completions"
 MODEL = os.getenv("MODEL", "deepseek-chat")
 
 BASE = Path(__file__).parent
-DB_FILE = BASE / "data" / "recruit.db"
 JD_FILE = BASE / "data" / "jd.txt"
 
 TOOLS = [
@@ -83,29 +84,21 @@ TOOLS = [
 ]
 
 
-def query(sql, params=()):
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
-
-
 def get_candidate(name):
-    rows = query("SELECT * FROM candidates WHERE name = ?", (name,))
+    rows = query("SELECT * FROM candidates WHERE name = %s", (name,))
     if rows:
         return rows[0]
     return {"error": f"没有找到候选人 {name}"}
 
 
 def list_candidates_by_city(city):
-    rows = query("SELECT name FROM candidates WHERE address = ?", (city,))
+    rows = query("SELECT name FROM candidates WHERE address = %s", (city,))
     return {"city": city, "names": [r["name"] for r in rows]}
 
 
 def filter_candidates(city, min_years):
     rows = query(
-        "SELECT name FROM candidates WHERE address = ? AND years >= ?",
+        "SELECT name FROM candidates WHERE address = %s AND years >= %s",
         (city, min_years),
     )
     return {"city": city, "min_years": min_years, "names": [r["name"] for r in rows]}

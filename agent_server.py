@@ -2,6 +2,7 @@ import json
 import os
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -19,10 +20,21 @@ from session_store import save as save_session
 # 但"我的配置靠别的模块顺手帮我加载"很脆弱——哪天调整 import 顺序就静默失效了。
 load_dotenv()
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app):
+    """
+    服务真正启动时执行这里的代码，关闭时执行 yield 之后的代码。
 
-# 启动时建表（幂等：表已存在就直接跳过）
-init_session_db()
+    为什么建表放这里，而不是放在文件顶部直接调用：
+      放在顶部的话，任何人 import agent_server 都会立刻去连 Postgres。
+      跑单元测试的 CI 机器上没有数据库，一 import 就卡住、报错。
+      原则：模块被 import 时不应该产生副作用（连库、发请求、写文件）。
+    """
+    init_session_db()      # 幂等，表已存在就跳过
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 WEB_FILE = Path(__file__).parent / "web" / "chat.html"
 
