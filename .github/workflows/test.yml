@@ -1,0 +1,37 @@
+# GitHub Actions：每次 push 自动跑测试（CI）
+# 文件必须放在 .github/workflows/ 下，GitHub 才会识别。
+
+name: tests
+
+# on 决定"什么时候跑"。push 和 pull_request 是最常用的两个入口。
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # runs-on 指定用哪台机器。ubuntu-latest 是 GitHub 免费提供的 Linux 虚拟机，
+    # 每次都是全新的，不会残留你本地的文件——这也正是 CI 的价值。
+    runs-on: ubuntu-latest
+
+    steps:
+      # ① 把仓库代码下载到这台虚拟机里。没有这一步，机器上是空的。
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      # ② 装 Python。版本要和本地一致，否则会出现"我本地能跑"的假象。
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # ③ 装依赖。pytest 没写进 requirements.txt，所以要单独装上；
+      #    这也提醒我们：测试依赖最好也进依赖文件，别的机器才知道要装什么。
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      # ④ 跑测试。任何一条失败，这一步就红，整个 job 判负。
+      - name: 运行测试
+        run: pytest -v

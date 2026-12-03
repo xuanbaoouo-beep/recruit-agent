@@ -110,6 +110,21 @@ def filter_candidates(city, min_years):
     )
     return {"city": city, "min_years": min_years, "names": [r["name"] for r in rows]}
 
+# 工具内部调用模型产生的用量（比如 match_candidate_to_jd 里那次"评委"调用），
+# 先记在这个"票据盒"里，由主循环每轮结束后收走。
+# 为什么不用返回值传：工具结果会原样回传给模型，塞一个 _usage 字段
+# 会污染上下文、浪费 token，而模型根本不需要知道花了多少钱。
+_TOOL_USAGE = []
+
+
+def drain_tool_usage(stats):
+    """把票据盒里的用量结算进总账，然后清空。"""
+    while _TOOL_USAGE:
+        u = _TOOL_USAGE.pop()
+        stats["prompt_tokens"] += u.get("prompt_tokens", 0)
+        stats["completion_tokens"] += u.get("completion_tokens", 0)
+
+
 def ask_json(messages):
     """
     一次"只要 JSON"的模型调用，不带工具。
@@ -136,6 +151,8 @@ def ask_json(messages):
     )
     resp.raise_for_status()
     data = resp.json()
+    # 这次调用也花钱了，先把票放进票据盒，由主循环统一结算
+    _TOOL_USAGE.append(data.get("usage") or {})
     return json.loads(data["choices"][0]["message"]["content"])
 
 
@@ -336,6 +353,7 @@ def run_agent(messages):
       不统计根本不知道钱花在哪、哪次提问特别贵。
     """
     stats = {"rounds": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0}
+    _TOOL_USAGE.clear()        # 清掉上一个请求可能残留的票据
 
     for i in range(MAX_ROUNDS):
         stats["rounds"] = i + 1
@@ -388,6 +406,9 @@ def run_agent(messages):
                 }
             )
 
+        # 工具内部那次模型调用（match_candidate_to_jd 的"评委"）也要算钱
+        drain_tool_usage(stats)
+
         # 每轮一行日志：哪一轮、多慢、调了哪些工具、这次花了多少 token
         # 注意不要打印完整工具结果——那会把控制台刷爆，细节留在日志文件里
         print(
@@ -425,7 +446,15 @@ def ask_stream(messages):
       data: [DONE]
     """
     key = os.getenv("DEEPSEEK_API_KEY")
-    body = {"model": MODEL, "messages": messages, "tools": TOOLS, "stream": True}
+    body = {
+        "model": MODEL,
+        "messages": messages,
+        "tools": TOOLS,
+        "stream": True,
+        # 流式默认不回报用量。这一项要求服务端在 [DONE] 之前
+        # 补发一个 choices 为空、只带 usage 的包，成本才统计得到。
+        "stream_options": {"include_usage": True},
+    }
 
     resp = requests.post(
         URL,
@@ -517,6 +546,7 @@ def run_agent_stream(messages):
     最终答案可能重复这一小段。实际很少发生，这里不做特殊处理。
     """
     stats = {"rounds": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0}
+    _TOOL_USAGE.clear()        # 同上：入口先清票据盒
 
     for i in range(MAX_ROUNDS):
         stats["rounds"] = i + 1
@@ -568,6 +598,9 @@ def run_agent_stream(messages):
                     "content": clip_result(result),
                 }
             )
+
+        # 结算工具内部调用模型的用量
+        drain_tool_usage(stats)
 
     # 出口二：跑满轮次
     stats["cost"] = (

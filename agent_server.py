@@ -285,6 +285,8 @@ def ask_stream_endpoint(payload: AskRequest, authorization: str = Header(default
                         req_id=req_id,
                         session_id=payload.session_id,
                         rounds=stats["rounds"],
+                        prompt_tokens=stats["prompt_tokens"],
+                        completion_tokens=stats["completion_tokens"],
                         cost=round(stats["cost"], 4),
                         answer_chars=len(answer),
                     )
