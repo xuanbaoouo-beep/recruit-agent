@@ -14,6 +14,25 @@ jobs:
     # 每次都是全新的，不会残留你本地的文件——这也正是 CI 的价值。
     runs-on: ubuntu-latest
 
+    # services 会在跑测试之前，先起一个 Redis 容器，和你的电脑上那个一样。
+    # 为什么必须加它：限流测试会真的读写 Redis，没有它就全被 skip 掉了，
+    # 等于"测试看着是绿的，其实一条限流用例都没跑"。
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    # REDIS_URL 指向这个 service。不写也能用默认值，
+    # 但显式写出来，别人看一眼就知道测试连的是哪台 Redis。
+    env:
+      REDIS_URL: redis://localhost:6379/0
+
     steps:
       # ① 把仓库代码下载到这台虚拟机里。没有这一步，机器上是空的。
       - name: 拉取代码

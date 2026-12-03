@@ -5,6 +5,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import redis
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
@@ -97,37 +98,102 @@ def check_token(authorization: str = Header(default="")):
 RATE_LIMIT = int(os.getenv("RATE_LIMIT", "10"))
 WINDOW_SECONDS = 60
 
-# 内存里的"记账本"：{session_id: [每次请求发生的时间戳]}
-# 为什么先放内存：实现最简单，也不用额外装服务。
-# 代价：服务重启就清零；将来开多个进程，每个进程各记各的账。
-# 正式系统会放 Redis，让所有实例共用一个账本。
-_hits = {}
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+
+# Redis 连接也是"第一次真要用时才建"，理由和 db._get_pool 一样：
+# import 这个模块不等于要连 Redis。CI 里没起 Redis，提前连会直接炸。
+_redis = None
+
+
+def _get_redis():
+    global _redis
+    if _redis is None:
+        # decode_responses=True：让读回来的值直接是 str，而不是 b"str"。
+        # 不加这句，你打印出来会看到 b'xxx'，比较字符串时永远不相等。
+        _redis = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+    return _redis
+
+
+# 限流逻辑的 Lua 版本。
+#
+# 为什么要把「剪旧 → 数 → 判断 → 记账 → 设过期」整段塞进一个脚本：
+#   分开一条条发，中间会被其他客户端的命令插队。两个请求可能同时数到 used=9，
+#   都判断"没超"，都记一笔，这一分钟就放进来了 11 次。
+#   Redis 执行一段 Lua 期间不会插入其他命令，整段等价于"一条原子命令"。
+#
+# 约定：KEYS[1] 是 key，其余参数走 ARGV。key 必须放 KEYS 而不是 ARGV，
+#       因为 Redis 集群要靠 KEYS 判断这个脚本该发到哪个节点去执行。
+# 返回：1 = 放行，0 = 拒绝。
+RATE_LIMIT_LUA = """
+local key    = KEYS[1]
+local now    = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit  = tonumber(ARGV[3])
+local member = ARGV[4]
+
+redis.call('ZREMRANGEBYSCORE', key, 0, now - window)
+local used = redis.call('ZCARD', key)
+if used >= limit then
+  return 0
+end
+redis.call('ZADD', key, now, member)
+redis.call('EXPIRE', key, window)
+return 1
+"""
 
 
 def check_rate_limit(session_id):
     """
-    滑动窗口限流：只数"从此刻往回 60 秒"内的请求次数。
+    滑动窗口限流：只数"从此刻往回 60 秒"内的请求次数。账本放在 Redis。
 
-    为什么不用"整点清零"（比如每分钟清零一次）：
-      那样会留缝——有人在 10:00:59 打满 10 次，10:01:00 计数清零，
-      马上再打满 10 次，两秒内来了 20 次。
-      滑动窗口永远只看最近 60 秒，没有这个缝。
+    为什么必须放 Redis，而不是原来那个进程内的 _hits 字典：
+      _hits 长在 Python 进程的内存里。uvicorn 开 2 个 worker 就是 2 本账，
+      每个进程各允许 10 次，合计 20 次——限流被悄悄放大了一倍。
+      Redis 是独立进程，所有 worker 查的是同一个键，账才算得准。
 
-    注意它防的是什么：防"同一个会话被脚本猛刷"。
+    为什么用有序集合(ZSET)而不是一个计数器：
+      计数器只能记"总共几次"，回答不了"最近 60 秒几次"。
+      ZSET 里每个成员是一次请求，分数是它发生的时间戳：
+        分数自动排好序 → 剪掉旧记录只要按分数切一刀
+        ZREMRANGEBYSCORE → 一条命令删掉所有过期记录
+        ZCARD            → 一条命令数出窗口内还剩几次
+      不用自己遍历，也不会因为历史越长越慢。
+
+    为什么最后还要包一层 Lua：
+      光靠上面几条命令，多个请求会互相插队（详见 RATE_LIMIT_LUA 上方的注释）。
+
+    这里防的是什么：防"同一个会话被脚本猛刷"。
     换个 session_id 就能绕过，所以它挡不住恶意攻击——
     真要对外，还得按 IP / 用户 / 全局总额度再限一层。
     """
+    key = f"rate:{session_id}"
     now = time.time()
+    client = _get_redis()
 
-    # 取出这个会话的记录，先把 60 秒之前的旧记录扔掉
-    hits = [t for t in _hits.get(session_id, []) if now - t < WINDOW_SECONDS]
+    try:
+        allowed = client.eval(
+            RATE_LIMIT_LUA,
+            1,          # 告诉 Redis：前面的参数里有几个是 key（这里是 1 个）
+            key,
+            now,
+            WINDOW_SECONDS,
+            RATE_LIMIT,
+            # 成员名特意拼了 uuid：ZSET 的成员是唯一的，同一毫秒的两个请求
+            # 如果成员名相同，后一个会把前一个覆盖掉，次数就少算一次。
+            # （不过脚本是原子执行的，同一毫秒的两个请求会一前一后排队，
+            #   真正防止覆盖的是这个 uuid；两者一起才彻底安全。）
+            f"{now}-{uuid.uuid4().hex}",
+        )
 
-    if len(hits) >= RATE_LIMIT:
-        # 429 是 HTTP 里"请求太频繁"的标准状态码
-        raise HTTPException(status_code=429, detail="请求太频繁，请稍后再试")
+        if allowed == 0:
+            # 429 是 HTTP 里"请求太频繁"的标准状态码
+            raise HTTPException(status_code=429, detail="请求太频繁，请稍后再试")
 
-    hits.append(now)
-    _hits[session_id] = hits
+    except redis.RedisError as e:
+        # Redis 挂掉时的取舍：放行(fail-open) 还是 拒绝(fail-closed)？
+        # 这里选放行——限流是保护性的附加功能，不该因为它自己坏了，
+        # 就把所有正常用户挡在门外。代价是这段时间限流失效，所以要留日志。
+        write_event("rate_limit_unavailable", session_id=session_id, error=str(e))
 
 
 @app.get("/")
