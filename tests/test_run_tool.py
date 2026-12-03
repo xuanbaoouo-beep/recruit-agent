@@ -7,7 +7,51 @@ run_tool 的测试。
   这些分支恰恰是最容易写错、也最容易在线上悄悄炸的地方。
 """
 
+import sqlite3
+
+import pytest
+
+import agent_with_tools
 from agent_with_tools import run_tool
+
+
+@pytest.fixture
+def temp_db(tmp_path, monkeypatch):
+    """
+    给每个用到它的用例准备一份"一次性"数据库。
+
+    为什么必须这样：
+      data/recruit.db 在 .gitignore 里，GitHub 上没有这个文件。
+      CI 里如果测试直接查真库，表都不存在，必然失败。
+      测试自己造数据、自己用临时目录，才能在哪台机器上都得到同样结果
+      —— 这就是"测试要自包含"的含义。
+
+    tmp_path：pytest 自动给每个用例一个独立临时目录，跑完自动清理。
+    monkeypatch：临时把 agent_with_tools 模块里的 DB_FILE 换成这份临时库，
+                 用例结束自动还原，不会污染其他用例。
+    """
+    db = tmp_path / "test.db"
+    conn = sqlite3.connect(db)
+    # 表结构和 init_db.py 保持一致，否则"测试过了、真实环境炸了"
+    conn.execute(
+        """
+        CREATE TABLE candidates (
+            name TEXT PRIMARY KEY,
+            degree TEXT,
+            years INTEGER,
+            address TEXT,
+            applied_at TEXT
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO candidates VALUES ('张三', '本科', 3, '北京', '2026-01-01')"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(agent_with_tools, "DB_FILE", db)
+    return db
 
 
 def test_unknown_tool_returns_error():
@@ -36,8 +80,12 @@ def test_missing_param_returns_error():
     assert "min_years" in result["error"]
 
 
-def test_get_candidate_returns_record():
-    """正常路径也留一个：证明上面那些错误处理没有把好路径一起弄坏。"""
+def test_get_candidate_returns_record(temp_db):
+    """正常路径也留一个：证明上面那些错误处理没有把好路径一起弄坏。
+
+    参数里写 temp_db，pytest 看到这个名字就会先执行上面的 fixture，
+    把临时库准备好再进这个函数——不需要手动调用。
+    """
     result = run_tool("get_candidate", '{"name": "张三"}')
 
     assert result["name"] == "张三"
