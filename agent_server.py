@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -7,9 +8,12 @@ from pathlib import Path
 
 import redis
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
+from rq import Queue
+from rq.exceptions import NoSuchJobError
+from rq.job import Job
 
 from agent_with_tools import run_agent, run_agent_stream
 from screening_agent import write_event
@@ -393,69 +397,118 @@ def ask_stream_endpoint(payload: AskRequest, authorization: str = Header(default
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
-# ---------------- 异步任务 ----------------# 任务账本：{task_id: {"status": "pending"/"done"/"error", ...}}
-# 放内存的取舍和限流一样：重启就丢、多进程各记各的。
-# 正式系统会放 Redis / 数据库，任务才能跨重启存活。
-TASKS = {}
+# ---------------- 异步任务 ----------------
+# 队列名。API 进程入队、worker 进程取单，两边必须用同一个名字，
+# 否则 worker 会去监听另一条空队列，单子永远烂在队里没人取。
+QUEUE_NAME = "default"
+
+# RQ 内部的 job 状态比我们对外暴露的多，这里统一翻译成前端认识的四种：
+#   pending = 排队中   running = 正在跑   done = 完成   error = 失败
+STATUS_MAP = {
+    "queued": "pending",
+    "deferred": "pending",
+    "scheduled": "pending",
+    "started": "running",
+    "finished": "done",
+    "failed": "error",
+    "stopped": "error",
+    "canceled": "error",
+}
 
 
-def _run_agent_task(task_id, payload, req_id):
+# RQ 专用的 Redis 连接，注意这里故意不和 _get_redis() 共用。
+#
+# 为什么必须分两条连接：_get_redis() 开了 decode_responses=True（限流要比字符串，
+# 不想看到 b'xxx'）。但 RQ 会把任务数据用 zlib 压缩后存进 Redis，那是一串
+# 二进制（形如 b'x\x9c...'）。拿 decode_responses=True 的连接去读，
+# redis 库会强行按 UTF-8 解码，直接抛 UnicodeDecodeError。
+#
+# 这个错误特别阴险：UnicodeDecodeError 的父类是 ValueError，
+# 会被"id 不合法就返回 404"的兜底逻辑顺手吃掉，最后伪装成"任务不存在"，
+# 让人以为是任务丢了，其实是读数据的方式不对。
+_rq_redis = None
+
+
+def _get_rq_redis():
+    global _rq_redis
+    if _rq_redis is None:
+        # 不传 decode_responses：读回来是 bytes，RQ 自己知道怎么解压和解码
+        _rq_redis = redis.Redis.from_url(REDIS_URL)
+    return _rq_redis
+
+
+def _get_queue():
     """
-    后台执行的任务体。
-
-    注意：这里已经离开 HTTP 请求了，出错没有任何人能"抛回去"，
-    所以必须自己 try 住，把失败记录在任务状态上，前端轮询时才看得到原因。
+    Queue 对象只是个"句柄"，内部没有连接状态，每次现造一个很便宜。
     """
-    try:
-        result = process_question(payload, req_id)
-        TASKS[task_id] = {"status": "done", "result": result}
-    except Exception as e:
-        write_event(
-            "task_error",
-            req_id=req_id,
-            session_id=payload.session_id,
-            task_id=task_id,
-            error=str(e),
-        )
-        TASKS[task_id] = {"status": "error", "error": str(e)}
+    return Queue(QUEUE_NAME, connection=_get_rq_redis())
+
 
 
 @app.post("/tasks", status_code=202)
-def create_task(
-    payload: AskRequest,
-    background_tasks: BackgroundTasks,
-    authorization: str = Header(default=""),
-):
+def create_task(payload: AskRequest, authorization: str = Header(default="")):
     """
-    提交异步任务：立刻返回取餐号，活儿留给后台。
+    提交异步任务：把单子写进 Redis 队列，立刻返回取餐号。
 
-    和 /ask 的差别只在"等不等"：
-      /ask   请求挂住 10 秒，然后直接给答案
-      /tasks 立刻返回 task_id，答案稍后用 GET /tasks/{id} 取
+    和以前那版的区别只有一个"在哪儿"：
+      以前：BackgroundTasks 把活儿丢给本进程的线程池 → 进程一停就没了
+      现在：单子写进 Redis → 任何 worker 进程都能来取，API 重启也无所谓
+
+    注意这里传给 enqueue 的是字符串 "tasks.run_question"，不是函数本身。
+    worker 是独立进程，它拿不到我们内存里的函数对象，只能靠这个名字
+    自己去 import tasks 模块。参数同理，必须是能变成 JSON 的基本类型。
     """
     check_token(authorization)
     check_rate_limit(payload.session_id)
 
-    task_id = uuid.uuid4().hex[:8]
-    req_id = uuid.uuid4().hex[:8]
-
-    TASKS[task_id] = {"status": "pending"}
-
-    # add_task = 把函数排进后台队列。FastAPI 会先把响应发出去，
-    # 再在线程池里执行它，所以不会卡住当前请求。
-    background_tasks.add_task(_run_agent_task, task_id, payload, req_id)
+    try:
+        job = _get_queue().enqueue(
+            "tasks.run_question",
+            payload.session_id,
+            payload.question,
+            # 单个任务最多跑 180 秒。没有这个上限，一个卡死的任务会一直占着 worker。
+            job_timeout=180,
+        )
+    except redis.RedisError as e:
+        # 和限流不同，这里必须 fail-closed：队列写不进去，就等于没收到这单，
+        # 还返回 202 就是骗用户"已受理"。用 503 明确说"服务暂时不可用"。
+        write_event("task_enqueue_error", session_id=payload.session_id, error=str(e))
+        raise HTTPException(status_code=503, detail="任务队列不可用，请稍后再试")
 
     # 202 Accepted = "已收下，但还没处理完"，正是提交异步任务该用的状态码
-    return {"task_id": task_id, "status": "pending"}
+    return {"task_id": job.id, "status": "pending"}
 
 
 @app.get("/tasks/{task_id}")
 def get_task(task_id: str, authorization: str = Header(default="")):
-    """查询任务进度。前端每隔一两秒调一次，直到 status 变成 done 或 error。"""
+    """
+    查询任务进度：状态和结果都从 Redis 读，不再问本进程的内存。
+
+    前端每隔一两秒调一次，直到 status 变成 done 或 error 就停止轮询。
+    """
     check_token(authorization)
 
-    task = TASKS.get(task_id)
-    if task is None:
+    # 先自己检查 id 格式，而不是靠 except ValueError 兜底：
+    # UnicodeDecodeError 也是 ValueError 的子类，用宽泛的 except 会把
+    # "Redis 读出来的数据解不开"这种真故障也吞成 404，排查时会被带偏。
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
         raise HTTPException(status_code=404, detail="任务不存在")
 
-    return {"task_id": task_id, **task}
+    try:
+        job = Job.fetch(task_id, connection=_get_rq_redis())
+    except NoSuchJobError:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    status = STATUS_MAP.get(job.get_status(), "pending")
+    body = {"task_id": task_id, "status": status}
+
+    if status == "done":
+        # rq 3 里 job.result 已标记废弃，用 return_value() 读执行结果
+        body["result"] = job.return_value()
+    elif status == "error":
+        # exc_info 是完整异常堆栈，几十行。只取最后一行（异常类型 + 消息），
+        # 既能让前端看懂原因，又不会把内部文件路径和代码贴给调用方。
+        lines = (job.exc_info or "").strip().splitlines()
+        body["error"] = lines[-1] if lines else "任务执行失败"
+
+    return body

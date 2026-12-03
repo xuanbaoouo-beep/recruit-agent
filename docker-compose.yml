@@ -1,0 +1,97 @@
+# 一条命令起整套系统：docker compose up --build
+#
+# 五个角色：
+#   postgres  数据库
+#   redis     队列和限流账本
+#   init      导入候选人数据（一次性，跑完就退出）
+#   api       接收 HTTP 请求
+#   worker    从队列取任务、调模型
+#
+# 最容易被忽略的一点：容器之间用"服务名"互相访问（postgres、redis），
+# 不能写 localhost——在容器里 localhost 指的是容器自己，它上面什么都没跑。
+
+# 下面三个服务的镜像、环境变量完全一样，抽出来复用（YAML 的锚点语法）。
+# 不抽的话同样的三行要抄三遍，改一处漏两处。
+x-app: &app
+  build: .
+  image: recruit-agent:latest
+  # .env 里的密钥、模型名、限流阈值原样注入容器
+  env_file: .env
+  # 注意：environment 的优先级高于 env_file，所以下面两行会覆盖
+  # .env 里的 REDIS_URL，以及 db.py 里 localhost:5433 的默认值。
+  environment:
+    DATABASE_URL: postgresql://postgres:devpass@postgres:5432/recruit
+    REDIS_URL: redis://redis:6379/0
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: devpass
+      POSTGRES_DB: recruit
+    # 数据放在命名卷里，容器删了数据还在；不挂的话 docker compose down 就全没了
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d recruit"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:6-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # 一次性任务：建表 + 灌候选人数据。
+  # 为什么单独一个服务而不是塞进 api 的启动命令：
+  #   api 可以起很多个副本，每个副本都去灌一遍数据既浪费又会打架。
+  #   初始化只该发生一次。
+  init:
+    <<: *app
+    command: ["python", "init_db.py"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app
+    ports:
+      - "8080:8080"
+    volumes:
+      # 把日志目录挂出来，宿主机上直接能看，不用每次 docker exec 进去
+      - ./logs:/app/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # 等 init 跑完再启动，否则接口可能在空表上回答"没有查到"
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    <<: *app
+    # 和本地那条命令一样。容器里是 Linux，其实用默认 Worker 也能 fork，
+    # 但统一用 SimpleWorker，本地和线上行为一致，少一类"线上和本地不一样"的坑。
+    command: ["rq", "worker", "default", "-u", "redis://redis:6379/0", "-w", "rq.SimpleWorker", "-P", "."]
+    volumes:
+      - ./logs:/app/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  pgdata:
