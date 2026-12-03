@@ -352,7 +352,16 @@ def run_agent(messages):
       Agent 一轮问答可能调用模型 2~5 次（每轮工具调用都要再问一次），
       不统计根本不知道钱花在哪、哪次提问特别贵。
     """
-    stats = {"rounds": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0}
+    # "tools" 记下这次问答一共调了哪些工具，评测脚本靠它判断"工具选得对不对"。
+    # 为什么放进 stats 而不是另开返回值：调用方本来就只接两个返回值，
+    # 多塞一个字段不用改任何现有调用。
+    stats = {
+        "rounds": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost": 0.0,
+        "tools": [],
+    }
     _TOOL_USAGE.clear()        # 清掉上一个请求可能残留的票据
 
     for i in range(MAX_ROUNDS):
@@ -409,7 +418,8 @@ def run_agent(messages):
         # 工具内部那次模型调用（match_candidate_to_jd 的"评委"）也要算钱
         drain_tool_usage(stats)
 
-        # 每轮一行日志：哪一轮、多慢、调了哪些工具、这次花了多少 token
+        # 记下这一轮调了哪些工具，供评测脚本判断"工具选得对不对"
+        stats["tools"].extend(tool_names)
         # 注意不要打印完整工具结果——那会把控制台刷爆，细节留在日志文件里
         print(
             f"  [第 {stats['rounds']} 轮] 耗时 {elapsed:.1f}s"
