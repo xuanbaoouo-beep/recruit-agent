@@ -7,12 +7,13 @@
 | 功能 | 入口 | 说明 |
 |---|---|---|
 | 工具调用 Agent | `agent_with_tools.py` | 模型自己决定调哪个工具（查候选人、列城市候选人、按条件筛选、匹配 JD），工具内部查 Postgres |
+| 知识库检索（RAG） | `kb.py` + 工具 `search_knowledge` | 文档切块 + 中文二元字组索引，按关键词检索原文片段，回答可带上出处 |
 | 简历批量筛选 | `screening_agent.py` | 逐份判断是否匹配 JD，输出 JSON + CSV，含重试与成本统计 |
 | HTTP 服务 | `agent_server.py` | `/ask`、`/ask/stream`、`/tasks`，带鉴权、限流、会话落库、request_id 日志 |
 | 异步任务 | `POST /tasks` + `GET /tasks/{id}` | 提交后立刻返回任务号，由独立 worker 进程执行，再轮询结果 |
 | 流式输出 | `POST /ask/stream` | SSE，答案逐字返回，首字延迟大幅缩短 |
 | 网页聊天 | `web/chat.html` | 打开 `/chat?token=...` 即可对话，会话号存在浏览器本地 |
-| 单元测试 | `tests/` | 16 个用例：裁剪、工具分派、截断、限流并发、任务队列 |
+| 单元测试 | `tests/` | 19 个用例：裁剪、工具分派、截断、限流并发、任务队列、知识库检索 |
 | 模型评测 | `evals/` | 20 条用例：工具选择、拒绝与安全、边界情况 |
 | 持续集成 | `.github/workflows/test.yml` | 每次 push 在干净环境跑 pytest（含 Redis service） |
 | 容器编排 | `docker-compose.yml` | 一条命令起齐 postgres / redis / init / api / worker |
@@ -24,6 +25,7 @@
 - FastAPI + uvicorn + pydantic
 - PostgreSQL 16 + psycopg 连接池
 - Redis 6 + RQ（任务队列、滑动窗口限流）
+- 知识库检索：Postgres 全文检索（`tsvector` + GIN 索引），中文按二元字组切分
 - 原生 HTML / CSS / JavaScript（`fetch` + ReadableStream，无框架）
 - pytest + GitHub Actions
 - Docker / Docker Compose
@@ -34,6 +36,7 @@
 recruit-agent/
 ├── data/
 │   ├── candidates.csv        # 候选人数据
+│   ├── kb/                   # 知识库原文（员工手册 / 招聘流程 / 岗位说明）
 │   └── jd.txt                # 岗位描述
 ├── output/                   # 筛选产物（JSON / CSV，不进仓库）
 ├── logs/                     # 每天一个 JSON 日志文件（不进仓库）
@@ -45,12 +48,14 @@ recruit-agent/
 │   ├── test_run_tool.py      # 工具分派与容错
 │   ├── test_trim.py          # 上下文裁剪
 │   ├── test_rate_limit.py    # 限流：429、会话隔离、并发不超发
-│   └── test_tasks.py         # 任务队列：入队回读、worker 执行、404
+│   ├── test_tasks.py         # 任务队列：入队回读、worker 执行、404
+│   └── test_kb.py            # 知识库：能命中、带出处、查不到时有提示
 ├── web/
 │   └── chat.html             # 网页聊天（流式渲染）
 ├── agent_with_tools.py       # 工具菜单、Agent 循环、重试、截断、成本、流式
 ├── agent_server.py           # 服务：鉴权、限流、异步任务、SSE、日志
 ├── tasks.py                  # 队列任务体（由 worker 执行）
+├── kb.py                     # 知识库：切块、建索引、检索
 ├── db.py                     # Postgres 连接池
 ├── session_store.py          # 会话落库（建表 / 读 / 写）
 ├── screening_agent.py        # 简历筛选 + 结构化日志
@@ -122,6 +127,7 @@ REDIS_URL=redis://localhost:6379/0
 
 ```powershell
 .\.venv\Scripts\python.exe init_db.py
+.\.venv\Scripts\python.exe kb.py     # 建知识库索引（RAG 检索用，文档改了要重跑）
 ```
 
 5. 启动服务（两个终端）
@@ -205,6 +211,7 @@ Authorization: Bearer <SERVICE_TOKEN>
 - **鉴权**：`SERVICE_TOKEN` 从 `.env` 读，缺失时直接 500 而不是默认放行；校验失败 401。
 - **限流**：Redis 有序集合做 60 秒滑动窗口，分数存时间戳；"剪旧 → 计数 → 判断 → 记账"包进 Lua 脚本保证原子，多进程共享同一份额度。Redis 故障时 fail-open 并记日志。
 - **异步任务**：`POST /tasks` 只入队并返回 task_id，worker 独立进程执行；任务状态存 Redis，进程重启不丢、多副本可见。入队失败返回 503（fail-closed）。
+- **知识库检索（RAG）**：`kb.py` 把 `data/kb/*.md` 按段落切块，中文按二元字组（bigram）切分后写入 `doc_chunks.tsv`（`tsvector` + GIN 索引）。检索按「命中关键词数 → ts_rank」两级排序；工具描述里要求模型先把问句改写成关键词（query rewriting），因为口语词（"几轮"）在文档里并不存在。查不到时返回值里显式带"不要推测"的提示，避免模型凭空编造。
 - **可观测**：每个请求生成 `request_id`，日志一行一个 JSON（`ts` / `event` / `req_id` / 耗时 / token / 费用 / 答案长度）。
 - **流式**：`stream=True` 逐块解析 SSE，前端用 `ReadableStream` 边收边渲染。
 
@@ -216,4 +223,5 @@ Authorization: Bearer <SERVICE_TOKEN>
 - 评测集靠关键词判卷，覆盖不了语义正确性；可引入 LLM-as-judge 补充。
 - 建表靠 `init_db.py` 与应用启动时的幂等建表，没有迁移工具；生产环境应引入 Alembic 管理 schema 版本。
 - 未做公网部署（域名 / HTTPS / 常驻进程管理）。
-- 仅按文本与结构化字段筛选，未接入向量检索。
+- 知识库检索是**关键词匹配**，不是语义匹配：中文按二元字组切分，靠工具描述让模型把问句改写成关键词来弥补语义鸿沟。遇到"几轮 vs 四轮"这类跨度大的问法仍可能检索失败；根治方案是 embedding + 向量检索。
+- 未接入向量检索，也没有重排（rerank）；候选片段只按命中词数和词频排序。

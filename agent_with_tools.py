@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 
 # 查库统一走 db.py 的连接池，不再自己连 SQLite 文件
 from db import query
+import kb
 
 load_dotenv()
 
@@ -81,6 +82,45 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_knowledge",
+
+            # ---- description 是工具定义里最值钱的一段文字 ----
+            # 模型就是靠这段话判断"什么时候该用这个工具、参数该填成什么样"。
+            # 它不参与业务逻辑，却直接决定模型选不选、填对填不对。
+            #
+            # 三个必须写清的东西：
+            #   ① 资料范围：不写清，模型会拿它去查候选人（那里该用 get_candidate）
+            #   ② query 的填法：这是本项目最关键的一句——
+            #      检索是关键词匹配，用户原话里"几轮""几天"这类词文档里根本没有，
+            #      原样传进去会检索失败。所以要明确要求模型**先改写成关键词**。
+            #      这就是常说的 query rewriting，模型自己就能做，不用额外写代码。
+            #   ③ 返回什么：让模型知道结果是"文档片段 + 出处"，
+            #      回答时可以注明依据来自哪份文件。
+            "description": (
+                "检索公司内部文字资料，包括员工手册（年假、加班、报销）、"
+                "招聘流程（面试轮次、offer 审批、背调）和岗位说明。"
+                "回答制度、流程、规则类问题时用它；查候选人信息不要用它。"
+                "query 参数请填关键词，不要填整句问话："
+                "例如问「面试一共几轮」就填「面试 轮次 流程」，"
+                "问「年假有几天」就填「年假 天数」。"
+            ),
+
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "检索关键词，多个词用空格分隔，例如：年假 天数",
+                    }
+                },
+                # required 里的字段模型必须给；不在里面的可以不给
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
 
@@ -102,6 +142,51 @@ def filter_candidates(city, min_years):
         (city, min_years),
     )
     return {"city": city, "min_years": min_years, "names": [r["name"] for r in rows]}
+
+
+def search_knowledge(query):
+    """
+    检索公司内部资料（员工手册 / 招聘流程 / 岗位说明），返回最相关的几段原文。
+
+    这是 kb.search() 的"工具版"。为什么不直接把 kb.search 挂在 run_tool 上，
+    非要再包一层：因为**返回值是给模型看的**，和给程序员调试看的不一样。
+
+    三处刻意的加工：
+      ① 删掉 score、hits
+         这两个是调参用的中间量。塞给模型只会占 token，还可能诱导它
+         在回答里说"相似度 0.0190"这种用户完全不想看的东西。
+      ② 把 doc_name 改名成 source
+         "出处"是模型能理解、能转述给用户的概念（"依据员工手册"）。
+      ③ 空结果要显式说出来
+         这是 RAG 最容易翻车的地方：检索没查到，模型不会说"没查到"，
+         而是凭着常识编一段。所以要在结果里直接写一句"没查到，请如实告知"，
+         把"不许编"这句话放到离模型最近的地方。
+
+    为什么这里不写 try/except：
+      run_tool 外面已经有一层兜底，任何异常都会变成 {"error": ...} 回给模型。
+      在这里再包一层，只会把错误信息包得更模糊，反而不好排查。
+    """
+    hits = kb.search(query)
+
+    if not hits:
+        return {
+            "query": query,
+            "count": 0,
+            "results": [],
+            # 这句话不是说给用户听的，是说给模型听的：明确禁止它自由发挥
+            "hint": "知识库里没有相关内容，请直接告诉用户没有查到，不要自行推测",
+        }
+
+    return {
+        "query": query,
+        "count": len(hits),
+        # 列表推导式：把每一行（字典）重新组装成模型需要的形状。
+        # r["doc_name"] 换成 source，r["content"] 原样保留，score/hits 丢掉。
+        "results": [
+            {"source": r["doc_name"], "content": r["content"]}
+            for r in hits
+        ],
+    }
 
 # 工具内部调用模型产生的用量（比如 match_candidate_to_jd 里那次"评委"调用），
 # 先记在这个"票据盒"里，由主循环每轮结束后收走。
@@ -212,6 +297,11 @@ def run_tool(name, arguments):
             return filter_candidates(args["city"], args["min_years"])
         if name == "match_candidate_to_jd":
             return match_candidate_to_jd(args["name"])
+        # 检索类工具：参数只有 query。
+        # 注意这里用的是 args["query"] —— 和菜单里 required 写的字段名必须一模一样，
+        # 差一个字母就会走到下面的 KeyError 分支，模型只会收到"缺少参数"。
+        if name == "search_knowledge":
+            return search_knowledge(args["query"])
 
         # 模型理论上不会点菜单外的工具，但真发生过（幻觉），所以要兜住
         return {"error": f"未知工具 {name}"}

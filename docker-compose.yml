@@ -29,6 +29,11 @@ services:
     environment:
       POSTGRES_PASSWORD: devpass
       POSTGRES_DB: recruit
+    # 映射一个宿主机端口，是为了让"在宿主机上跑的脚本"（init_db.py、kb.py、pytest）
+    # 也能连进来。容器之间仍然走服务名 postgres:5432，不受这一行影响。
+    # 用 5434 而不是 5432/5433：这两个已经被本机其他 Postgres 占着。
+    ports:
+      - "5434:5432"
     # 数据放在命名卷里，容器删了数据还在；不挂的话 docker compose down 就全没了
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -41,6 +46,9 @@ services:
 
   redis:
     image: redis:6-alpine
+    # 同理：宿主机上的 pytest / worker 要能连，所以映射到 6380（6379 已被别的东西占着）
+    ports:
+      - "6380:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
