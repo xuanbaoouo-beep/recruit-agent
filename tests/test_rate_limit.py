@@ -41,7 +41,8 @@ def session_id(redis_client):
     """
     sid = f"test-{uuid.uuid4().hex}"
     yield sid
-    redis_client.delete(f"rate:{sid}")
+    # 用生产同一个函数拼 key，避免测试清理的 key 和限流实际用的 key 对不上。
+    redis_client.delete(a.rate_limit_key(sid))
 
 
 def test_blocks_after_limit(session_id):
@@ -67,7 +68,7 @@ def test_sessions_do_not_share_quota(session_id):
         # 这里如果抛了 429，说明 key 没按会话隔离，账记串了
         a.check_rate_limit(other)
     finally:
-        a._get_redis().delete(f"rate:{other}")
+        a._get_redis().delete(a.rate_limit_key(other))
 
 
 def test_concurrent_requests_never_exceed_limit(session_id):

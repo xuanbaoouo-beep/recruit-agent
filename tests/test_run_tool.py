@@ -28,11 +28,12 @@ def fake_db(monkeypatch):
     """
     rows = [
         {
-            "name": "张三",
+            "name": "陈嘉禾",
             "degree": "本科",
-            "years": 3,
-            "address": "北京",
-            "applied_at": "2026-01-01",
+            "years": 0,
+            "city": "上海",
+            "school": "上海大学",
+            "applied_at": "2026-11-18",
         }
     ]
 
@@ -76,7 +77,32 @@ def test_get_candidate_returns_record(fake_db):
     参数里写 fake_db，pytest 会先执行上面的 fixture，
     把假数据准备好再进这个函数。
     """
-    result = run_tool("get_candidate", '{"name": "张三"}')
+    result = run_tool("get_candidate", '{"name": "陈嘉禾"}')
 
-    assert result["name"] == "张三"
-    assert result["address"] == "北京"
+    assert result["name"] == "陈嘉禾"
+    assert result["city"] == "上海"
+
+
+def test_load_jd_supports_two_jobs():
+    """两个岗位各读各的文件，不能串。
+
+    这两条用例只读本地 .txt，不连库也不调模型，所以能进 CI。
+    它们守的是一个很隐蔽的 bug：缓存如果只用一个全局槽位，
+    先读 backend 再读 ai_intern 会拿到彼此的内容，判断结论就串岗了。
+    """
+    assert "AI 应用开发实习生" in agent_with_tools.load_jd("ai_intern")
+    assert "后端开发工程师" in agent_with_tools.load_jd("backend")
+
+
+def test_load_jd_rejects_unknown_job():
+    """模型传了不认识的岗位名，要明确报错并列出可选值。
+
+    为什么不许静默回退到默认 JD：
+      那样"这个人在后端岗符不符合"会被按实习岗回答，
+      用户看到的是一份看起来很正常、其实答非所问的结论。
+    """
+    with pytest.raises(ValueError) as exc:
+        agent_with_tools.load_jd("frontend")
+
+    assert "ai_intern" in str(exc.value)
+    assert "backend" in str(exc.value)

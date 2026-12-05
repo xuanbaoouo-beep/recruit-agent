@@ -8,3 +8,6 @@ psycopg[binary] == 3.3.9
 psycopg-pool == 3.3.3
 redis == 8.2.0
 rq == 3.0.1
+# 本地 embedding 模型（知识库向量检索用）。选它而不是调 API 的原因见 kb.py 顶部注释：
+# 只有一个密钥、零调用成本、隐私不出本机。首次运行会自动下载 ~90MB 的中文小模型。
+fastembed == 0.9.1

@@ -1,0 +1,37 @@
+{
+  "ai_intern": {
+    "title": "AI 应用开发实习生（上海）",
+    "hard": {
+      "degree_min": "本科",
+      "major_keywords": ["计算机", "软件", "数据科学", "大数据", "人工智能", "信息管理", "通信"],
+      "city": "上海",
+      "min_days_per_week": 4,
+      "min_months": 6,
+      "student_status": ["在校"],
+      "relax_graduation_years": [2026]
+    },
+    "soft": [
+      {"key": "python", "label": "Python 基础与数据处理（pandas / csv）", "weight": 3},
+      {"key": "http_api", "label": "HTTP 接口调用（requests / 看懂接口文档）", "weight": 2},
+      {"key": "llm_api", "label": "大模型 API 调用（Chat Completions）", "weight": 2},
+      {"key": "sql", "label": "SQL 增删改查", "weight": 1},
+      {"key": "git", "label": "Git 基本操作（clone / commit / push）", "weight": 1}
+    ]
+  },
+  "backend": {
+    "title": "后端开发工程师（上海·社招）",
+    "hard": {
+      "degree_min": "本科",
+      "min_years": 3,
+      "city": "上海"
+    },
+    "soft": [
+      {"key": "language", "label": "精通 Python 或 Go 至少一门", "weight": 3},
+      {"key": "web_framework", "label": "FastAPI / Django / Gin 等 Web 框架", "weight": 2},
+      {"key": "database", "label": "PostgreSQL / MySQL 与索引优化", "weight": 2},
+      {"key": "redis", "label": "Redis 与缓存穿透/雪崩应对", "weight": 1},
+      {"key": "docker", "label": "Docker 与 CI/CD 流程", "weight": 1},
+      {"key": "scale", "label": "高并发 / 消息队列经验（加分）", "weight": 1}
+    ]
+  }
+}

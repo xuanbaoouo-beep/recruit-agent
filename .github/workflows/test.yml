@@ -14,9 +14,16 @@ jobs:
     # 每次都是全新的，不会残留你本地的文件——这也正是 CI 的价值。
     runs-on: ubuntu-latest
 
-    # services 会在跑测试之前，先起一个 Redis 容器，和你的电脑上那个一样。
-    # 为什么必须加它：限流测试会真的读写 Redis，没有它就全被 skip 掉了，
-    # 等于"测试看着是绿的，其实一条限流用例都没跑"。
+    # services 会在跑测试之前，先起独立的 Redis 和 Postgres 容器。
+    #
+    # 为什么两个都要：
+    #   限流测试真的读写 Redis，没有它就全被 skip；
+    #   知识库测试真的查 Postgres，没有它也会全被 skip。
+    #   旧版只起了 Redis，结果"测试看着是绿的，其实数据库相关用例一条都没跑"。
+    #
+    # 为什么用 service 容器而不是 mock：
+    #   这些用例要验证的正是"真实 Redis / Postgres 下的行为"——
+    #   Lua 原子性、tsvector 检索、ON CONFLICT 写入，mock 还原不了。
     services:
       redis:
         image: redis:7-alpine
@@ -28,10 +35,33 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
-    # REDIS_URL 指向这个 service。不写也能用默认值，
-    # 但显式写出来，别人看一眼就知道测试连的是哪台 Redis。
+      postgres:
+        # 用带 pgvector 扩展的镜像：kb.py 要建 vector 列和 HNSW 索引，
+        # 原版 postgres:16 里没有这个扩展，建表会直接失败。
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: devpass
+          POSTGRES_DB: recruit
+        ports:
+          - 5432:5432
+        # healthcheck 让 Actions 等到数据库真的能连了再开始跑测试，
+        # 否则第一步 init_db.py 可能抢在 Postgres 启动完成之前执行，直接连接失败。
+        options: >-
+          --health-cmd "pg_isready -U postgres -d recruit"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    # 显式写出连接地址，别人一眼能看到测试连的是哪台服务。
+    # 注意这里用的是 localhost:5432：在 GitHub Actions 的 job 里，
+    # service 容器的端口被映射到 runner 本机，不是用服务名访问。
     env:
       REDIS_URL: redis://localhost:6379/0
+      DATABASE_URL: postgresql://postgres:devpass@localhost:5432/recruit
+      # CI 里不下载 embedding 模型：既省时间，也避免"网络抖动让 CI 时快时慢"。
+      # 关掉后 kb.py 只建关键词索引，向量相关用例会 skip（skip 是可见的，不是假绿），
+      # 混合检索的融合逻辑本身由不依赖模型的单测覆盖。
+      EMBED_DISABLED: "1"
 
     steps:
       # ① 把仓库代码下载到这台虚拟机里。没有这一步，机器上是空的。
@@ -51,7 +81,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest
 
-      # ④ 跑测试。任何一条失败，这一步就红，整个 job 判负。
+      # ④ 初始化数据库和数据。
+      #    为什么必须在跑测试之前做：
+      #      tests/test_kb.py 会直接查 doc_chunks 表，表不存在或没数据时它会 skip。
+      #      旧 CI 没有这一步，所以数据库相关用例看着"通过"，其实一条都没执行。
+      #    init_db.py：建 candidates / 索引，并导入 data/resumes.json
+      #    kb.py     ：建 doc_chunks 表、灌知识库、建 GIN 索引
+      - name: 初始化数据库和知识库
+        run: |
+          python init_db.py
+          python kb.py
+
+      # ⑤ 跑测试。任何一条失败，这一步就红，整个 job 判负。
       #    必须用 "python -m pytest" 而不是直接 "pytest"：
       #    加了 -m 之后，Python 才会把项目根目录放进 sys.path，
       #    tests/ 里的 "import agent_server" 才找得到。

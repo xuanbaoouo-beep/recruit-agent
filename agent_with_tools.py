@@ -21,18 +21,100 @@ URL = "https://api.deepseek.com/chat/completions"
 MODEL = os.getenv("MODEL", "deepseek-chat")
 
 BASE = Path(__file__).parent
-JD_FILE = BASE / "data" / "jd.txt"
+
+# 现在有两个岗位：一个实习生岗、一个社招岗。
+# 为什么不把 JD 写进代码：
+#   招聘要求会改（加一条硬条件、调薪资范围），写进代码意味着改一次就要发一次版；
+#   放在 .txt 里，改完文件缓存按 mtime 自动失效，不用重启服务。
+# 为什么用"短名 → 文件名"的映射，而不是让模型直接传文件路径：
+#   让模型传路径等于把服务器的文件系统暴露给模型，
+#   它完全可能传 ../../.env 之类的路径。只给它几个固定的枚举值，
+#   传进来的名字先在这张表里查，查不到就报错，安全边界清晰。
+JD_FILES = {
+    "ai_intern": BASE / "data" / "jd.txt",         # AI 应用开发实习生 · 上海
+    "backend": BASE / "data" / "jd_backend.txt",   # 后端开发工程师 · 上海社招
+}
+
+# JD 文件缓存。
+# 为什么需要它：
+#   match_candidate_to_jd 每被调用一次，旧代码就 read_text() 一次。
+#   用户问"陈嘉禾符合吗、林知远符合吗"时，同一个文件会被反复读、反复解码。
+#   文件只有几百字节，读一次不算贵，但这是纯重复劳动，而且把"读磁盘"
+#   和"调模型"混在一起，排查失败时分不清是谁的问题。
+#
+# 为什么是"每个岗位一个槽位"而不是一个全局槽位：
+#   两个 JD 文件不会同时被修改。如果共用一个 mtime，
+#   先读 backend 再问 ai_intern 时会发现 mtime 变了又重读一遍，
+#   两个文件来回"打架"，缓存等于没有。
+#
+# 为什么不用 functools.lru_cache：
+#   lru_cache 只认参数，不认文件内容。JD 改了以后缓存不会失效，
+#   必须重启服务才能生效。这里用"修改时间"当版本号：
+#   文件没变 → 直接用缓存；文件变了 → 自动重读。
+#
+# 为什么是字典而不是两个全局变量：
+#   字典的读写是原子的（CPython 里单个 key 的赋值/读取不会被线程切一半），
+#   多线程下最坏情况是同时多读一次文件，不会读到"一半新一半旧"的文本。
+_JD_CACHE = {}
+
+
+def load_jd(job="ai_intern"):
+    """
+    读取某个岗位的描述文件，按修改时间做缓存。
+
+    job: JD_FILES 里的短名（ai_intern / backend）。
+         默认 ai_intern，因为主岗位是实习生岗，大多数提问都针对它。
+
+    返回：JD 的完整文本。
+
+    名字不认识时：
+      抛 ValueError，并在消息里列出所有可选值。
+      这条错误会被 run_tool 的兜底接住，变成 {"error": ...} 回给模型，
+      模型看到"可选值只有 ai_intern / backend"就有机会自己改对。
+      如果这里静默回退到默认岗位，模型会把"后端岗"的结论当成"实习岗"的，
+      用户完全看不出来——错误的结论比报错危险得多。
+
+    文件不存在时：
+      同样不捕获 FileNotFoundError，直接往上抛，由 run_tool 变成错误信息。
+      在这里吞掉异常反而会让错误原因变模糊。
+    """
+    path = JD_FILES.get(job)
+    if path is None:
+        raise ValueError(
+            "未知岗位 {!r}，可选值：{}".format(job, ", ".join(sorted(JD_FILES)))
+        )
+
+    mtime = path.stat().st_mtime
+    cached = _JD_CACHE.get(job)
+
+    # 只有修改时间变了才重读。
+    # 注意：不同文件系统的 mtime 精度不同，但对"人手改一次 JD"这个场景足够。
+    if cached is None or cached["mtime"] != mtime:
+        _JD_CACHE[job] = {
+            "mtime": mtime,
+            "text": path.read_text(encoding="utf-8"),
+        }
+
+    return _JD_CACHE[job]["text"]
+
 
 TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "get_candidate",
-            "description": "按候选人姓名查询他的简历信息（学历、工作年限、城市、投递时间）",
+            # description 把"能查到哪些字段"写清楚：
+            #   不写的话，模型问"她哪个学校毕业的"时会以为查不到，
+            #   转而凭常识编一个学校——这正是 c26 那类题要拦的编造。
+            "description": (
+                "按候选人姓名查询简历基本信息，返回城市、学历、院校、专业、毕业年份、"
+                "工作年限、求职状态、期望岗位、每周可实习天数、可实习月数、技能列表、"
+                "工作与项目经历、投递时间"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "候选人姓名，例如：张三"}
+                    "name": {"type": "string", "description": "候选人姓名，例如：陈嘉禾"}
                 },
                 "required": ["name"],
             },
@@ -72,11 +154,32 @@ TOOLS = [
         "function": {
             "name": "match_candidate_to_jd",
             # description 要写清"返回什么"，否则模型不知道这个工具能拿来回答问题
-            "description": "判断某位候选人是否符合当前招聘岗位(JD)要求，返回是否匹配和一句话理由",
+            # description 要说清"返回了什么"，否则模型拿到一大坨 JSON 不知道该引用哪几项，
+            # 更可能只把 match 抄给用户、把 score / 缺失项全丢掉。
+            "description": (
+                "判断某位候选人是否符合某个岗位的要求，返回：是否匹配、0-100 综合评分、"
+                "硬条件逐项核验结果（哪条过了、哪条没过、简历里的实际值）、"
+                "技能分项得分与简历原文证据、缺失项。"
+                "默认按主招岗位「AI 应用开发实习生（上海）」判断；"
+                "如果问的是后端社招岗，把 job 填成 backend。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "候选人姓名，例如：张三"}
+                    "name": {"type": "string", "description": "候选人姓名，例如：陈嘉禾"},
+                    # 可选参数：不填就按默认岗位判断。
+                    # 为什么要用 enum 而不是自由文本：
+                    #   模型很容易把"后端岗"写成"后端开发工程师""java后端"十几种说法，
+                    #   自由文本根本对不上代码里的文件名；enum 把它限制在两个值上，
+                    #   填错时模型也能从报错里看到候选值。
+                    "job": {
+                        "type": "string",
+                        "enum": ["ai_intern", "backend"],
+                        "description": (
+                            "岗位代号：ai_intern=AI 应用开发实习生（默认），"
+                            "backend=后端开发工程师（社招）"
+                        ),
+                    },
                 },
                 "required": ["name"],
             },
@@ -94,8 +197,9 @@ TOOLS = [
             # 三个必须写清的东西：
             #   ① 资料范围：不写清，模型会拿它去查候选人（那里该用 get_candidate）
             #   ② query 的填法：这是本项目最关键的一句——
-            #      检索是关键词匹配，用户原话里"几轮""几天"这类词文档里根本没有，
-            #      原样传进去会检索失败。所以要明确要求模型**先改写成关键词**。
+            #      检索是"关键词 + 向量"混合的，向量能兜住"换个说法"，
+            #      但关键词那一路仍然要求用户原话里的"几轮""几天"被改写：
+            #      文档里写的是"共四轮"，口语词不改成"轮次"就少一路精确命中。
             #      这就是常说的 query rewriting，模型自己就能做，不用额外写代码。
             #   ③ 返回什么：让模型知道结果是"文档片段 + 出处"，
             #      回答时可以注明依据来自哪份文件。
@@ -124,6 +228,44 @@ TOOLS = [
 ]
 
 
+def _city_variants(city):
+    """
+    把模型/用户给的城市名，扩展成数据库里可能出现的几种写法。
+
+    为什么需要它：
+      数据库里存的是"北京"，而模型完全可能把用户原话"北京市"原样传进来。
+      旧代码用 address = %s 精确匹配，结果就是明明有 2 个北京候选人，
+      却回答"没有找到"。这类错误很隐蔽：SQL 没报错，只是查不到。
+
+    做法：
+      ① 去掉首尾空白（用户输入经常带空格）
+      ② 如果以"市"结尾，同时尝试去掉"市"的版本（北京市 → 北京）
+      ③ 如果没带"市"，同时尝试补上"市"的版本（北京 → 北京市）
+      这样 "北京" 和 "北京市" 都能命中同一批数据。
+
+    为什么不用 LIKE '%城市%'：
+      LIKE 会把"上海路""上海花园"这类地址误判成上海，
+      而且前置通配符用不上普通索引，数据一多就退化成全表扫描。
+      "精确值 + 有限的几种标准写法"更可控，也能吃到 (city, years) 索引。
+
+    返回：排好序的列表。排序是为了让同样的输入永远生成同样的 SQL 参数，
+      调试时不会因为集合顺序变化而以为"结果不稳定"。
+    """
+    city = (city or "").strip()
+    if not city:
+        return [""]
+
+    variants = {city}
+    if city.endswith("市"):
+        # 去掉最后一个"市"。len > 1 是防御：避免把单个"市"字切成空串。
+        if len(city) > 1:
+            variants.add(city[:-1])
+    else:
+        variants.add(city + "市")
+
+    return sorted(variants)
+
+
 def get_candidate(name):
     rows = query("SELECT * FROM candidates WHERE name = %s", (name,))
     if rows:
@@ -132,14 +274,26 @@ def get_candidate(name):
 
 
 def list_candidates_by_city(city):
-    rows = query("SELECT name FROM candidates WHERE address = %s", (city,))
+    # ANY(%s::text[])：把 Python 列表当成 Postgres 数组传进去，
+    # 等价于 city IN ('北京', '北京市')。
+    # ::text[] 是显式类型声明，避免驱动在某些版本下把列表当成别的类型。
+    variants = _city_variants(city)
+    rows = query(
+        "SELECT name FROM candidates WHERE city = ANY(%s::text[])",
+        (variants,),
+    )
     return {"city": city, "names": [r["name"] for r in rows]}
 
 
 def filter_candidates(city, min_years):
+    # 城市用"多种写法"匹配，年限仍然走 >= 的数值比较。
+    # 这条 SQL 正好能吃到 init_db.py 里建的 (city, years) 复合索引：
+    # 先用 city 定位到某个城市，再在结果里按 years 过滤。
+    variants = _city_variants(city)
     rows = query(
-        "SELECT name FROM candidates WHERE address = %s AND years >= %s",
-        (city, min_years),
+        "SELECT name FROM candidates "
+        "WHERE city = ANY(%s::text[]) AND years >= %s",
+        (variants, min_years),
     )
     return {"city": city, "min_years": min_years, "names": [r["name"] for r in rows]}
 
@@ -212,8 +366,13 @@ def ask_json(messages):
       工具内部做判断时，我们不需要它再去调工具，只想要一段结构化的 JSON，
       所以这里用第 3 周学过的 response_format 强制 JSON 输出。
 
-    注意：生产环境里这里也应该复用 ask() 的重试逻辑，
-          为了这一课不把代码堆太长，暂时只保留 timeout + raise_for_status。
+    失败时怎么办：
+      这里不做重试，直接把 requests / JSON 的异常抛出去。
+      调用方是 match_candidate_to_jd，而它又被 run_tool 包着，
+      异常最终会变成 {"error": ...} 回给模型，由模型决定"换个候选人再试"
+      还是"告诉用户判断服务暂时不可用"。
+      如果在这里自己重试 3 次，用户要等更久，而且失败原因会被重重包裹，
+      反而不如把决定权交给最外层。
     """
     key = os.getenv("DEEPSEEK_API_KEY")
     body = {
@@ -234,40 +393,472 @@ def ask_json(messages):
     return json.loads(data["choices"][0]["message"]["content"])
 
 
-def match_candidate_to_jd(name):
+# ============================================================================
+# 匹配评分卡：硬条件走规则，软条件才交给模型
+# ============================================================================
+#
+# 旧版是"整份 JD + 整份简历丢给模型，让它回 true/false"。三个问题：
+#   ① 不可复现：同一份简历今天判符合、明天判不符合，HR 没法拿它当依据；
+#   ② 不可解释：只给一个布尔值，HR 问"卡在哪一条"时答不上来；
+#   ③ 不会算分：一批候选人都"符合"时，没法排序（先面谁？）。
+#
+# 新版把判断拆成两半：
+#   硬条件（学历/专业/城市/到岗天数/实习月数/在校身份/工作年限）——纯数字与集合比较，
+#     用下面的纯函数算，结果 100% 可复现，而且不花一分钱；
+#   软条件（技能熟不熟、项目深不深）——必须读文本，才交给模型打分，
+#     并且强制它逐字摘抄简历原文当证据，把"我觉得他会 Python"变成"简历里写了什么"。
+#
+# 为什么不把规则直接写进 match_candidate_to_jd 里：
+#   规则是纯函数，单元测试不连库、不调模型就能验（见 tests/test_match_scorecard.py）。
+#   混进那个要查库、要发请求的函数里，就只能靠跑真实调用去验证，又慢又贵。
+#
+# 为什么硬条件要否决、软条件只打分：
+#   招聘的常识是"硬门槛过了才有得谈"。硬条件不过还给个 70 分，
+#   会让人误以为"分挺高，可以面"，反而制造错误预期。
+#   所以这里规定：任一硬条件不过 → match=false、score=0，直接短路，不再调模型。
+JD_SPEC_FILE = BASE / "data" / "jd_specs.json"
+
+# 规格文件缓存，思路和 _JD_CACHE 一样（按 mtime 失效）。
+# 区别：jd.txt 是"给模型读的原文"，jd_specs.json 是"给代码用的规则"，
+# 两份文件分开存，改文案不会误改规则，改阈值也不会动到模型看到的 JD。
+_JD_SPEC_CACHE = {}
+
+# 学历是有序的，不能拿字符串直接比大小（"硕士" > "本科" 在字符串比较里不成立）。
+# 这里显式给出等级：数字越大越高。别名（专科/学士/研究生）是给简历里各种写法兜底的。
+DEGREE_RANK = {
+    "大专": 1,
+    "专科": 1,
+    "本科": 2,
+    "学士": 2,
+    "硕士": 3,
+    "研究生": 3,
+    "博士": 4,
+}
+
+# 单条证据最多留多少字。
+# 为什么要截：工具结果最终会被 clip_result 按 2000 字符硬切，
+# 一份评分卡有 5~6 个评分项，每项证据都抄一大段，JSON 会被切成半截，
+# 模型看到的就是坏 JSON——比没有证据更糟。40 字足够定位到简历里的那句话。
+EVIDENCE_LIMIT = 40
+
+
+def load_jd_spec(job="ai_intern"):
     """
-    判断某个候选人是否符合当前岗位（JD）要求。
+    读取某个岗位的"结构化规则"（硬条件阈值 + 软条件评分项）。
 
-    这是"工具内部再调一次模型"的典型模式：
-      外层 Agent 负责决定"要判断谁"，
-      内层这次调用只干一件小事——当评委，输出 {match, reason}。
+    job: JD_FILES 里的短名。先用 JD_FILES 校验名字，保证"有 JD 文本"和
+         "有评分规则"是同一批岗位，不会出现模型能选、代码却读不到规则的情况。
 
-    为什么不把 JD 和简历直接塞给外层模型？
-      因为外层模型的上下文里已经有对话历史、工具结果，
-      再塞 JD + 简历会重复占用 token；而且"判断"和"对话"混在一起，
-      prompt 容易互相干扰。拆成两步，各自专注。
+    返回：该岗位的 dict，形如
+        {"title": ..., "hard": {...}, "soft": [{"key", "label", "weight"}, ...]}
 
-    代价：一次工具调用 = 多花一次模型请求的钱（这块暂未计入 stats）。
+    为什么缓存整个文件而不是单个岗位：
+      jd_specs.json 就几百字节，两个岗位也永远在同一个文件里。
+      整文件缓存一次，按 job 取 key 即可，比给每个岗位各存一份更省事，
+      也不会有"两个岗位的 mtime 互相打架"的问题。
+    """
+    if job not in JD_FILES:
+        raise ValueError(
+            "未知岗位 {!r}，可选值：{}".format(job, ", ".join(sorted(JD_FILES)))
+        )
+
+    mtime = JD_SPEC_FILE.stat().st_mtime
+    cached = _JD_SPEC_CACHE.get("file")
+    if cached is None or cached["mtime"] != mtime:
+        _JD_SPEC_CACHE["file"] = {
+            "mtime": mtime,
+            "data": json.loads(JD_SPEC_FILE.read_text(encoding="utf-8")),
+        }
+
+    specs = _JD_SPEC_CACHE["file"]["data"]
+    if job not in specs:
+        # 只加 jd.txt 不加规则，会让匹配工具在运行时突然报错。
+        # 这里把"缺哪个岗位"写清楚，改的时候一眼知道补哪段。
+        raise ValueError(
+            "岗位 {!r} 缺少结构化规则，{} 里只有：{}".format(
+                job, JD_SPEC_FILE.name, ", ".join(sorted(specs))
+            )
+        )
+    return specs[job]
+
+
+def _shorten(text, limit=EVIDENCE_LIMIT):
+    """把一段话压成一行、并限长。换行会让工具结果里出现大量 \\n，模型读起来更费劲。"""
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _check(item, required, actual, passed, note=""):
+    """
+    一条硬条件的核验结果。
+
+    四个字段是刻意设计的，正好回答 HR 会问的四件事：
+      item     哪一条（学历 / 城市 / 工作年限 …）
+      required 岗位要求什么（本科及以上）
+      actual   简历里实际是什么（大专）—— 这是"证据"里最硬的一种：字段原文
+      pass     过没过
+      note     没过时的人话原因（大专 低于 本科）
+    """
+    return {
+        "item": item,
+        "required": required,
+        "actual": actual,
+        "pass": bool(passed),
+        "note": note,
+    }
+
+
+def check_hard_conditions(candidate, spec):
+    """
+    按 jd_specs.json 的 hard 段，逐条核验候选人。
+
+    candidate: 数据库查出来的候选人字典（不是简历文本）
+    spec:      load_jd_spec 返回的岗位规则
+
+    返回：按"学历 → 专业 → 城市 → 到岗 → 时长 → 身份 → 年限"顺序排好的列表。
+      顺序固定是有意的：同样的输入永远得到同样的输出，
+      无论是人看报告还是 diff 两次评测，都不会因为字典顺序变化而误判"结论变了"。
+
+    这里不做任何模型调用——纯函数，所以能被 pytest 直接覆盖。
+    """
+    hard = spec.get("hard") or {}
+    checks = []
+
+    # ---- ① 学历：等级比较 ----
+    need_degree = hard.get("degree_min")
+    if need_degree:
+        have = (candidate.get("degree") or "").strip()
+        need_rank = DEGREE_RANK.get(need_degree)
+        have_rank = DEGREE_RANK.get(have)
+        if have_rank is None:
+            # 学历缺失/写法不认识 → 判不通过。
+            # 为什么和下面"专业缺失就放行"不一样：学历是招聘里最硬的否决项，
+            # 系统没法核验就不该替 HR 放行；而专业是一组模糊的"相关专业"，
+            # 缺字段时按"需人工确认"处理更合理（见下一条）。
+            checks.append(
+                _check("学历", f"{need_degree}及以上", have or "未填写", False,
+                       "简历里没有可核验的学历")
+            )
+        else:
+            ok = have_rank >= need_rank
+            checks.append(
+                _check("学历", f"{need_degree}及以上", have, ok,
+                       "" if ok else f"{have} 低于 {need_degree}")
+            )
+
+    # ---- ② 专业：关键词白名单 ----
+    keywords = hard.get("major_keywords")
+    if keywords:
+        major = (candidate.get("major") or "").strip()
+        if not major:
+            # 专业没写不算否决：JD 只说"相关专业"，没给可机械核验的清单，
+            # 缺字段时刷掉一个人风险大于收益，标成"需人工确认"交给 HR。
+            checks.append(
+                _check("专业", "相关专业", "未填写", True, "需人工确认专业是否相关")
+            )
+        else:
+            ok = any(k in major for k in keywords)
+            checks.append(
+                _check("专业", "相关专业（" + " / ".join(keywords) + "）", major, ok,
+                       "" if ok else f"{major} 不在相关专业清单内")
+            )
+
+    # ---- ③ 城市 ----
+    # 用 _city_variants 兼容"上海 / 上海市"两种写法，理由见该函数注释。
+    city = hard.get("city")
+    if city:
+        have = (candidate.get("city") or "").strip()
+        ok = bool(have) and bool(set(_city_variants(have)) & set(_city_variants(city)))
+        checks.append(
+            _check("城市", city, have or "未填写", ok,
+                   # 后端岗的 JD 写的是"上海，或可在 1 个月内到岗上海"，
+                   # 但简历数据里没有"可到岗城市/到岗时间"字段。
+                   # 这里按当前城市判断，并在备注里说明需要 HR 确认调动意愿；
+                   # 不假装知道简历没写的事，也不悄悄放宽成"全国都算过"。
+                   "" if ok else f"当前在{have or '未知城市'}，简历未标注能否到岗{city}")
+        )
+
+    # ---- ④ 每周到岗天数 ----
+    need_days = hard.get("min_days_per_week")
+    if need_days is not None:
+        have = candidate.get("available_days")
+        ok = isinstance(have, int) and have >= need_days
+        checks.append(
+            _check("每周到岗", f"≥{need_days} 天", f"{have} 天" if have is not None else "未填写",
+                   ok, "" if ok else "每周可到岗天数不足或未填写")
+        )
+
+    # ---- ⑤ 可实习月数 ----
+    need_months = hard.get("min_months")
+    if need_months is not None:
+        have = candidate.get("available_months")
+        ok = isinstance(have, int) and have >= need_months
+        checks.append(
+            _check("实习时长", f"≥{need_months} 个月",
+                   f"{have} 个月" if have is not None else "未填写",
+                   ok, "" if ok else "可实习月数不足或未填写")
+        )
+
+    # ---- ⑥ 在校身份 ----
+    statuses = hard.get("student_status")
+    if statuses:
+        status = (candidate.get("job_status") or "").strip()
+        year = candidate.get("graduation_year")
+        relax_years = hard.get("relax_graduation_years") or []
+
+        if status in statuses:
+            checks.append(_check("在校身份", "在校生", status, True))
+        elif status == "应届" and year in relax_years:
+            # JD 原文是"2027 届优先，2026 届优秀者可放宽"。
+            # 放宽年份写成配置而不是硬编码 2026：明年招聘季改 JSON 就行，不用改代码。
+            checks.append(
+                _check("在校身份", "在校生", f"{status}（{year} 届）", True,
+                       f"{year} 届按 JD 放宽条款处理")
+            )
+        else:
+            checks.append(
+                _check("在校身份", "在校生", status or "未填写", False,
+                       f"当前身份为「{status or '未填写'}」，岗位要求在校生")
+            )
+
+    # ---- ⑦ 工作年限 ----
+    need_years = hard.get("min_years")
+    if need_years is not None:
+        have = candidate.get("years")
+        ok = isinstance(have, int) and have >= need_years
+        checks.append(
+            _check("工作年限", f"≥{need_years} 年", f"{have} 年" if have is not None else "未填写",
+                   ok, "" if ok else "工作经验年限不足")
+        )
+
+    return checks
+
+
+def _plain(text):
+    """
+    只保留字母、数字和汉字，去掉一切标点与空白。
+
+    str.isalnum() 对汉字也返回 True，所以这一行同时覆盖中英文，不用额外判断编码范围。
+    """
+    return "".join(ch for ch in str(text) if ch.isalnum())
+
+
+def _evidence_in_resume(evidence, candidate):
+    """
+    粗略校验模型给的证据是不是真的摘自简历。
+
+    为什么值得校验：模型很容易把"他应该会 Redis"写成
+    evidence: "熟悉 Redis"——看起来像原文，其实简历里根本没这句。
+    这种证据比没有证据更坏，因为它让 HR 以为有据可查。
+
+    做法：两边都只留字母/数字/汉字后做子串匹配。
+      为什么不能直接拿 JSON 文本比：技能在简历里存成 ["Go", "Java"]，
+      模型摘抄时会写成 "Go,Java"，引号和空格一夹，直接子串匹配必然对不上，
+      verified 会被误判成 false——那这个字段就失去意义了。
+      去掉标点后两边都是 "GoJava"，匹配才反映"这句话在不在简历里"。
+
+    只做"在不在"的判断，不做语义比对——语义比对要再调一次模型，成本不值得。
+    """
+    if not evidence:
+        return False
+    needle = _plain(evidence)
+    if not needle:
+        return False
+    return needle in _plain(json.dumps(candidate, ensure_ascii=False))
+
+
+def score_soft_conditions(candidate, jd, spec):
+    """
+    让模型给软条件逐项打分，并附上简历原文证据。
+
+    candidate: 候选人字典
+    jd:        JD 原文（让模型看到上下文，而不是只看到干巴巴的评分项）
+    spec:      岗位规则，soft 段决定打哪几项、每项权重多少
+
+    返回：
+      {"items": [{"key","item","weight","score","evidence","verified"}],
+       "missing": ["简历里没体现的要求"],
+       "summary": "总体评价",
+       "score": 加权总分 0-100}
+
+    为什么权重在代码里算、不让模型直接给总分：
+      模型给总分是"拍脑袋"，两次调用能差 15 分，而且无法解释。
+      让它只对单个评分项打分，总分由 weight × score 算出来，
+      同样的分项永远得到同样的总分，口径也能被 HR 复核。
+    """
+    items = spec.get("soft") or []
+    if not items:
+        return {"items": [], "missing": [], "summary": "", "score": 0}
+
+    # 把评分项列成清单塞进 prompt。
+    # 为什么要给 key：模型回的是 JSON，key 是代码对回配置的唯一凭据；
+    # 只靠中文 label 匹配，模型改一个字（"Python 基础"→"Python 基础语法"）就对不上了。
+    menu = "\n".join(
+        "- key={}｜{}｜权重 {}".format(it["key"], it["label"], it.get("weight", 1))
+        for it in items
+    )
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是招聘评委。硬性条件已由系统单独核验并通过，"
+                "这里只评估技能与经验这类软条件，不要用软条件去推翻匹配结论。"
+                "每个评分项都要给 0-100 的整数分；evidence 必须逐字摘抄简历原文，"
+                "不许改写、不许推测；简历里没提到的项 score 记 0、evidence 留空。"
+                '只输出 JSON：{"items": [{"key": "评分项 key", "score": 整数, '
+                '"evidence": "原文摘抄"}], "missing": ["简历里完全没体现的要求"], '
+                '"summary": "不超过 30 字的总体评价"}'
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"岗位要求：\n{jd}\n\n"
+                f"评分项（必须每项都给分）：\n{menu}\n\n"
+                f"候选人简历：\n{json.dumps(candidate, ensure_ascii=False)}"
+            ),
+        },
+    ]
+
+    data = ask_json(messages)
+    if not isinstance(data, dict):
+        # 模型偶尔会返回数组而不是对象（response_format 只能保证是合法 JSON）。
+        # 这里归一成空字典，让下面的"缺项补 0"逻辑自然接住，不抛异常。
+        data = {}
+
+    got = {}
+    for item in data.get("items") or []:
+        if isinstance(item, dict) and item.get("key"):
+            got[str(item["key"])] = item
+
+    scored = []
+    for it in items:
+        raw = got.get(it["key"]) or {}
+        try:
+            value = int(round(float(raw.get("score", 0))))
+        except (TypeError, ValueError):
+            # 模型给了"85 分""高"这种非数字：按 0 处理。
+            # 宁可让这一项拉低总分，也不要因为格式问题整条匹配失败。
+            value = 0
+        value = max(0, min(100, value))     # 防止模型给 120 分或负数
+
+        evidence_raw = str(raw.get("evidence") or "").strip()
+        # 先校验再截断：截断后带省略号，就不再是原文了，校验必然失败。
+        verified = _evidence_in_resume(evidence_raw, candidate)
+        scored.append(
+            {
+                "key": it["key"],
+                "item": it["label"],
+                "weight": it.get("weight", 1),
+                "score": value,
+                "evidence": _shorten(evidence_raw),
+                "verified": verified,
+            }
+        )
+
+    total_weight = sum(s["weight"] for s in scored) or 1
+    total_score = round(sum(s["score"] * s["weight"] for s in scored) / total_weight)
+
+    # 缺失项两路合并：
+    #   ① 模型自己说"简历里没体现"的；
+    #   ② 分项低于 40 分的（模型觉得有但不熟，对 HR 来说一样是缺口）。
+    #
+    # 去重不能只做"完全相等"：模型列的是"FastAPI / Django / Gin 等 Web 框架经验"，
+    # 而配置里的 label 是"FastAPI / Django / Gin 等 Web 框架"，差两个字就会被当成两条，
+    # 报告里出现两行几乎一样的话。所以用"互相包含"来判重，保留先出现的那条。
+    missing = [str(x).strip() for x in (data.get("missing") or []) if str(x).strip()]
+    for s in scored:
+        if s["score"] < 40 and not any(
+            s["item"] in m or m in s["item"] for m in missing
+        ):
+            missing.append(s["item"])
+
+    return {
+        "items": scored,
+        "missing": missing,
+        "summary": _shorten(data.get("summary") or ""),
+        "score": total_score,
+    }
+
+
+def match_candidate_to_jd(name, job="ai_intern"):
+    """
+    判断某个候选人是否符合某个岗位（JD）要求，输出可解释的评分卡。
+
+    为什么 job 要单独传进来，而不是永远读那一份 JD：
+      同一个人的简历，放在两个岗位下结论完全不同：
+        江砚白（4 年后端）→ 后端社招岗匹配，实习岗不匹配（已毕业、非在校）；
+        林知远（研二在读）→ 实习岗匹配，后端社招岗不匹配（没有 3 年经验）。
+      只保留一份 JD 的话，这类"同一人不同岗"的对比根本做不了。
+
+    处理流程（每一步为什么这样做，见对应函数的注释）：
+      ① 查人        —— 查无此人直接返回错误，不再往下花钱
+      ② 读 JD 原文  —— 给模型的上下文，也是 job 的合法性校验
+      ③ 读结构化规则 —— 硬条件阈值 + 软条件评分项
+      ④ 硬条件核验  —— 纯函数，逐项 pass/fail
+      ⑤ 硬条件有不过 → match=false、score=0，短路返回（不调模型）
+      ⑥ 全部通过    → 调模型给软条件打分，按权重合成 score
+
+    返回（给模型看的工具结果）：
+      name / job / match / score / hard_checks / hard_failed /
+      soft_scores / evidence / missing / reason
     """
     candidate = get_candidate(name)
     if "error" in candidate:
         return candidate          # 查无此人，直接把错误交回去，不用浪费一次模型调用
 
-    jd = JD_FILE.read_text(encoding="utf-8")
+    # 两份都走缓存：JD 或规则文件改了（mtime 变化）会自动重读，不用重启服务。
+    jd = load_jd(job)
+    spec = load_jd_spec(job)
 
-    judge_messages = [
-        {
-            "role": "system",
-            "content": '你是招聘评委。只输出 JSON：{"match": true 或 false, "reason": "不超过 30 字的理由"}',
-        },
-        {
-            "role": "user",
-            "content": f"岗位要求：\n{jd}\n\n候选人：\n{json.dumps(candidate, ensure_ascii=False)}",
-        },
-    ]
+    checks = check_hard_conditions(candidate, spec)
+    failed = [c for c in checks if not c["pass"]]
 
-    result = ask_json(judge_messages)
-    result["name"] = name        # 补上姓名，方便外层模型对上是谁
+    result = {
+        "name": name,             # 补上姓名，方便外层模型对上是谁
+        "job": job,               # 补上岗位代号，避免两个岗位的结论被混在一起
+        "match": not failed,
+        "score": 0,
+        "hard_checks": checks,
+        "hard_failed": [c["item"] for c in failed],
+        "soft_scores": [],
+        "evidence": [],
+        "missing": [],
+        "reason": "",
+    }
+
+    if failed:
+        # 硬条件是否决项，没过就不花模型的钱去打分：
+        # 这时给"技能 80 分"没有意义，反而会让模型把"分挺高"说成"可以面试"。
+        # 但失败原因要逐条写清楚，HR 才知道卡的是学历、档期还是城市。
+        result["missing"] = [
+            f"{c['item']}：{c['note'] or c['actual']}" for c in failed
+        ]
+        result["reason"] = "硬条件未通过：" + "；".join(result["missing"])
+        return result
+
+    try:
+        soft = score_soft_conditions(candidate, jd, spec)
+    except Exception as e:
+        # 硬条件已经算出来了，这是确定的事实，不能因为软评分接口挂了就一起丢掉。
+        # 所以降级返回：match 有结论、score 留空（None 比 0 诚实）、
+        # 错误写进 soft_error，由外层模型如实告诉用户"技能评分暂时不可用"。
+        result["score"] = None
+        result["soft_error"] = f"{type(e).__name__}: {e}"
+        result["reason"] = "硬条件全部满足；技能评分暂时不可用"
+        return result
+
+    result["score"] = soft["score"]
+    result["soft_scores"] = soft["items"]
+    # evidence 单独拎一份出来：这是"结论有据可查"的直接体现，
+    # 模型回答时可以直接引用，不用在一堆分项里再翻。
+    result["evidence"] = [s["evidence"] for s in soft["items"] if s["evidence"]]
+    result["missing"] = soft["missing"]
+    result["reason"] = (
+        f"硬条件全部满足，技能匹配度 {soft['score']} 分"
+        + (f"；缺失：{'、'.join(soft['missing'][:3])}" if soft["missing"] else "")
+    )
     return result
 
 
@@ -296,7 +887,10 @@ def run_tool(name, arguments):
         if name == "filter_candidates":
             return filter_candidates(args["city"], args["min_years"])
         if name == "match_candidate_to_jd":
-            return match_candidate_to_jd(args["name"])
+            # job 是可选的：模型没填就用默认的实习岗。
+            # 这里用 args.get 而不是 args["job"]，因为 required 里只有 name，
+            # 用方括号会在"模型没传 job"时抛 KeyError，把一个正常请求变成错误。
+            return match_candidate_to_jd(args["name"], args.get("job", "ai_intern"))
         # 检索类工具：参数只有 query。
         # 注意这里用的是 args["query"] —— 和菜单里 required 写的字段名必须一模一样，
         # 差一个字母就会走到下面的 KeyError 分支，模型只会收到"缺少参数"。
@@ -393,7 +987,10 @@ def ask(messages):
         except requests.HTTPError as e:
             # 拿到状态码，才能区分"该重试"还是"重试也没用"
             status = e.response.status_code if e.response is not None else 0
-            if 400 <= status < 500:
+            # 408（请求超时）和 429（限流）虽然是 4xx，但属于临时性故障，
+            # 和 5xx 一样值得重试。其余 4xx（400 参数错 / 401 key 错 /
+            # 402 余额不足 / 403 无权限）重试一百次也是同样结果，立刻失败。
+            if 400 <= status < 500 and status not in (408, 429):
                 raise                # 自己的请求有问题，重试纯属浪费时间和钱
             last_error = e
             print(f"  [ask] 第 {attempt} 次失败（HTTP {status}），稍后重试")
@@ -426,6 +1023,32 @@ INPUT_PRICE = float(os.getenv("INPUT_PRICE", "2")) / 1_000_000
 OUTPUT_PRICE = float(os.getenv("OUTPUT_PRICE", "8")) / 1_000_000
 
 
+def _parse_tool_args(raw):
+    """
+    把模型给的参数（JSON 字符串）解析成字典，解析不了就返回 None。
+
+    为什么不直接把 json.loads 写在 run_agent 里：
+      它要处理"解析失败"这个分支，写在主循环里会让主循环多出三行与主线无关的
+      try/except，把"调度"和"容错"混在一起。
+
+    为什么解析失败要吞掉异常、返回 None：
+      参数不是合法 JSON 时，run_tool 里已经有一层 try/except 会把错误回给模型，
+      模型有机会自己改。评测这边只需要知道一个事实——"这次参数没法解析"，
+      所以记 None 比抛异常更合适：抛出去会中断整轮对话，代价远大于收益。
+
+    为什么不在这里做类型/必填校验：
+      校验规则属于"评测判分"，不属于"运行时"。运行时该做的是让模型看到错误并重试，
+      评测该做的是记录事实、事后算分。两件事混在一起，会导致线上为了评测而变慢。
+    """
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    # 保险：模型理论上一定返回对象，但真出现过返回数组/字符串的情况。
+    # 不是字典就当解析失败处理，免得下游 args.get 崩掉。
+    return parsed if isinstance(parsed, dict) else None
+
+
 def run_agent(messages):
     """
     跑完一次完整的 Agent 交互，返回 (回答文本, 统计信息)。
@@ -444,6 +1067,22 @@ def run_agent(messages):
         "completion_tokens": 0,
         "cost": 0.0,
         "tools": [],
+        # tools 只记了"调了哪个工具"，这里再记一份"带了什么参数"。
+        #
+        # 为什么需要它：
+        #   评测里有一层叫"参数准确率"。工具选对了但 city 填成"上海市"、
+        #   min_years 填成字符串 "2年"，结果照样是错的，可光看工具名完全发现不了。
+        #   没有参数明细，这一类失败在评测里就是隐形的。
+        #
+        # 为什么不让 run_tool 顺手记：
+        #   run_tool 是业务代码，它的职责是"把工具跑起来"。
+        #   为了评测去改它的签名或返回值，会让业务代码背上评测的包袱。
+        #   这里只是旁路抄一份（copy），run_tool 一行都不用动。
+        #
+        # 为什么每一项是 {"name", "args"} 而不是直接存那段 JSON 字符串：
+        #   评测要判"必填参数有没有给、类型对不对"，必须先拿到字典。
+        #   字符串留给模型/日志看，字典留给程序判，各司其职。
+        "tool_calls": [],
     }
     _TOOL_USAGE.clear()        # 清掉上一个请求可能残留的票据
 
@@ -487,6 +1126,16 @@ def run_agent(messages):
         for call in message["tool_calls"]:
             name = call["function"]["name"]
             tool_names.append(name)
+
+            # 旁路抄一份"工具名 + 参数"，只给评测用，不参与业务逻辑。
+            # 注意这里刻意**不**复用 run_tool 内部解析出来的 args：
+            # 那就得改 run_tool 的返回值（比如多返回一个 args），
+            # 而 run_tool 的调用方不止这一处，改签名会牵连一整个链路。
+            # 多解析一次 JSON 的成本可以忽略，换来的是业务代码零改动。
+            stats["tool_calls"].append(
+                {"name": name, "args": _parse_tool_args(call["function"]["arguments"])}
+            )
+
             result = run_tool(name, call["function"]["arguments"])
             messages.append(
                 {

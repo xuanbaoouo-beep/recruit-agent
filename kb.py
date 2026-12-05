@@ -1,5 +1,5 @@
 """
-知识库（RAG 的"R"）：文档 → 切块 → 建索引 → 存 Postgres → 按关键词检索。
+知识库（RAG 的"R"）：文档 → 切块 → 建索引（关键词 + 向量）→ 存 Postgres → 混合检索。
 
 ================================ 这个文件在干什么 ================================
 
@@ -43,7 +43,14 @@ RAG 的做法是：先把资料切碎存好，用户提问时只捞出最相关�
 2) 索引（index）
    数据量大时，"按内容找段落"如果每行都要读一遍原文，会很慢。
    索引是提前建好的"词 → 有哪些段落包含它"的目录，查目录比翻全书快得多。
-   本项目用的是 Postgres 的全文检索索引（GIN），不是向量索引。
+   本项目现在有两套索引，分别解决两种问法：
+     ① GIN（tsvector，关键词）：问"年假"这种**词**能不能命中；
+     ② HNSW（vector，向量）：问"休假可以休多久"这种**意思**能不能命中——
+        问句和原文一个字都不重合时，关键词检索必然失败，向量检索靠语义把
+        "休假"和"年假"拉到一起。
+   两路结果用 RRF（Reciprocal Rank Fusion）按"排名"融合，
+   而不是把两种分数直接相加——关键词的 ts_rank 和向量的余弦距离量纲不同，
+   直接相加没有意义，按名次融合不需要调权重（细节见 rrf_fuse）。
 
 3) 二元字组（bigram）
    中文没有空格，而 Postgres 的全文检索是按空格/标点切词的。
@@ -63,6 +70,7 @@ RAG 的做法是：先把资料切碎存好，用户提问时只捞出最相关�
 把它包成工具交给模型（下一步），RAG 就闭环了。
 """
 
+import os                 # 读环境变量：换 embedding 模型不用改代码
 import re                 # 正则：用来做文本切分和匹配
 from pathlib import Path  # 面向对象的路径操作，比字符串拼路径安全
 
@@ -85,6 +93,40 @@ TOP_K = 3
 #   太短 → 一句半句，缺上下文；
 #   太长 → 一段里混了好几个主题，检索时区分度下降。
 CHUNK_SIZE = 240
+
+# ---------------- 向量检索配置 ----------------
+# 为什么用本地小模型而不是调 API：
+#   项目里只有 DeepSeek 的 key，而它没有 embedding 接口；
+#   再申请一家（OpenAI / 通义）意味着多一个密钥、多一份账单、多一个故障点。
+#   BAAI/bge-small-zh-v1.5 只有 ~90MB，在 CPU 上编码一句是毫秒级，
+#   隐私也不出本机——这是"够用就好"的工程选择。
+EMBED_MODEL = os.getenv("EMBED_MODEL", "BAAI/bge-small-zh-v1.5")
+
+# 向量维度必须和模型一致（bge-small-zh-v1.5 是 512）。
+# 写进建表语句的 vector(512) 里：维度不一致时数据库会直接拒绝写入，
+# 而不是悄悄存进去、等查询时才返回一堆错误的相似度。
+EMBED_DIM = int(os.getenv("EMBED_DIM", "512"))
+
+# 每一路先召回多少条候选，再交给 RRF 融合。
+# 只取 top-3 融合意义不大：两路各自的第一名都可能是错的，
+# 拉宽到 20 条，正确答案往往在"某一路的前几名"里，融合才能把它顶上来。
+CANDIDATE_POOL = 20
+
+# RRF 公式里的平滑常数，业界常用 60（来自原论文的经验值）。
+# 它的作用是压住"第 1 名和第 2 名"的差距，让第二路的高排名结果也有分量：
+#   1/(60+1) ≈ 0.0164，1/(60+2) ≈ 0.0161，第 1 名只是略高于第 2 名。
+RRF_K = 60
+
+# 余弦距离上限：超过它就别返回了。
+# 为什么必须有这个阈值：
+#   向量检索有个"副作用"——无论问什么都一定能算出"最近的几条"。
+#   用户问"火箭燃料怎么加注"，它照样会返回 3 段员工手册，因为库里的东西
+#   总有一个离问题最近。这会直接毁掉"查不到就如实说没查到"这条底线：
+#   search_knowledge 看到非空结果就不会写"没有查到"，模型于是拿着无关原文硬答。
+# 0.55 是拿本库 15 块 + bge-small-zh 实测标定的：
+#   真相关问句距离 0.28~0.47，无关问句 0.58 以上。
+# 换 embedding 模型必须重新标定——不同模型的距离分布完全不同，不能照抄。
+VECTOR_MAX_DISTANCE = float(os.getenv("VECTOR_MAX_DISTANCE", "0.55"))
 
 
 def bigrams(text):
@@ -219,6 +261,119 @@ def _doc_title(text):
     return ""
 
 
+# ============================================================================
+# 向量：把一段文字变成一个 512 维的"意思坐标"
+# ============================================================================
+#
+# 为什么关键词检索不够：
+#   用户问"休假可以休多久"，员工手册里写的是"年假为五天"。
+#   两句话一个字都不重合，二元字组当然一个都命中不了，检索直接返回空。
+#   向量模型把两句话编码成方向接近的向量，`<=>`（余弦距离）就能把它们排到前面。
+#
+# 为什么模型要"懒加载"：
+#   import kb 的时候如果就加载模型，所有测试（包括完全不碰知识库的）都要先等
+#   几秒钟加载 ONNX，还会在没装模型的机器上直接炸掉。
+#   所以第一次真的要编码时才加载，失败也只是让检索退回关键词模式。
+#
+# 为什么失败要"降级"而不是"报错"：
+#   向量检索是增强项，不是必需项。模型下载不下来（公司网络封了 HuggingFace）、
+#   数据库没装扩展时，系统应该继续用关键词给出可用结果，而不是整个工具不可用。
+#   降级信息会打一行日志，方便发现"怎么一直是关键词在跑"。
+
+_embedder = None
+_embedder_error = None
+
+
+def _get_embedder():
+    """第一次调用时加载本地模型；加载失败就记住失败原因，不反复重试。"""
+    global _embedder, _embedder_error
+
+    # 显式关闭开关：CI 里既省掉 90MB 下载，也避免"网络抖动让 CI 时快时慢"。
+    # 关掉后 build() 只建关键词索引、search() 退回纯关键词，行为完全可预期。
+    # 每次调用都读环境变量（不缓存成模块常量），这样测试和脚本可以随时切换。
+    if os.getenv("EMBED_DISABLED"):
+        return None
+
+    if _embedder is None and _embedder_error is None:
+        try:
+            # 延迟导入：没装 fastembed 的机器（比如只跑匹配逻辑的环境）不该被拖累
+            from fastembed import TextEmbedding
+
+            _embedder = TextEmbedding(model_name=EMBED_MODEL)
+        except Exception as exc:  # noqa: BLE001 - 任何失败都只降级，不中断
+            _embedder_error = str(exc)
+            print(f"[kb] 向量模型不可用，检索退回关键词模式：{exc}")
+    return _embedder
+
+
+def embed(texts):
+    """把一批文本编码成向量列表；模型不可用时返回 None。"""
+    model = _get_embedder()
+    if model is None:
+        return None
+    # fastembed 的 embed() 返回 numpy 数组，转成 Python float 才能写进 SQL 参数
+    return [[float(x) for x in vector] for vector in model.embed(texts)]
+
+
+def vector_literal(vector):
+    """
+    向量 → pgvector 认的字面量：'[0.01,0.02,...]'。
+
+    为什么用字符串而不是装 pgvector 的 Python 包：
+      为了写一个向量再装一个驱动适配器，收益太小。
+      Postgres 侧用 %s::vector 做类型转换，一行 SQL 就能搞定，
+      也少一个"驱动版本和数据库版本不匹配"的坑。
+    """
+    return "[" + ",".join(f"{x:.6f}" for x in vector) + "]"
+
+
+def rrf_fuse(rankings, k=TOP_K, rrf_k=RRF_K):
+    """
+    RRF（Reciprocal Rank Fusion）：把多路检索结果按"名次"融合。
+
+    参数：
+      rankings  多路结果，每一路是按相关度排好序的行列表（每行至少有 id）
+      k         最后返回几条
+      rrf_k     平滑常数（见文件头的说明）
+
+    为什么按名次而不是按分数：
+      关键词那路的分数是 ts_rank（0.01 量级），向量那路是余弦距离（0~2），
+      两把尺子量出来的数不能直接相加。而"排第几"是同一把尺子：
+        分数 = Σ 1 / (rrf_k + 名次)
+      一个结果被两路都排得很靠前，分数自然最高——这就是"共识"。
+      好处是不需要给两路调权重，换个 embedding 模型也不用重新调参。
+
+    为什么先按 id 聚合：
+      同一块内容可能两路都命中，要合成一条，不能返回两条一模一样的原文。
+    """
+    merged = {}
+    for ranking in rankings:
+        for rank, row in enumerate(ranking, start=1):
+            item = merged.setdefault(
+                row["id"],
+                {
+                    "id": row["id"],
+                    "doc_name": row["doc_name"],
+                    "content": row["content"],
+                    "score": 0.0,
+                    # hits 只有关键词那路有，向量那路没有"命中几个词"的概念
+                    "hits": row.get("hits", 0),
+                    "matched_by": [],
+                },
+            )
+            item["score"] += 1.0 / (rrf_k + rank)
+            # 记录这块是被哪一路召回的，排查"向量到底有没有起作用"时很有用
+            item["matched_by"].append(row.get("_source", "keyword"))
+
+    # 排序要完全确定：分数相同再比关键词命中数，最后用 id 兜底。
+    # 不然同样的问题两次运行可能给出不同顺序，评测数会莫名其妙地抖。
+    ordered = sorted(
+        merged.values(),
+        key=lambda r: (-r["score"], -r["hits"], r["id"]),
+    )
+    return ordered[:k]
+
+
 def build():
     """
     重建整张索引表：建表 → 建索引 → 清空 → 逐文档切块写入。
@@ -231,7 +386,18 @@ def build():
       如果将来涨到几万块，就要改成"按文档增量"：只重算改过的那份文件。
       这是一个典型的"先用简单方案，等规模上来了再优化"的取舍。
     """
-    # ---- 建表 ----
+    # ---- 建扩展 + 建表 ----
+    # 向量列的类型 vector / 距离运算符 <=> 都来自 pgvector 扩展。
+    # 没有扩展时 CREATE TABLE ... vector(512) 会直接语法错误，
+    # 所以先尝试装扩展；装不上（镜像不对/没权限）就退回"只有关键词"的旧表结构，
+    # 系统仍然可用，只是少了语义召回这一路。
+    has_vector = True
+    try:
+        db.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    except Exception as exc:  # noqa: BLE001
+        has_vector = False
+        print(f"[kb] 没有可用的 pgvector 扩展，本次只建关键词索引：{exc}")
+
     # CREATE TABLE IF NOT EXISTS：表不存在才创建，已存在就跳过（可重复执行）。
     #
     # 字段含义：
@@ -244,7 +410,18 @@ def build():
     #             给模型看、给用户看的必须是能读懂的原文。
     #   tsv       专门给检索用的索引列，存的是 bigram 之后的"词 + 位置"结构。
     #             数据库里 tsvector 类型就是干这个的，查询时不用自己解析。
+    #   embedding 语义向量。同一段意思在这里是"方向"，问句向量和它越接近，
+    #             余弦距离 `<=>` 越小。存 NULL 表示这块没编码（模型不可用时）。
     db.execute("""
+        CREATE TABLE IF NOT EXISTS doc_chunks (
+            id       SERIAL PRIMARY KEY,
+            doc_name TEXT NOT NULL,
+            seq      INT  NOT NULL,
+            content  TEXT NOT NULL,
+            tsv      tsvector NOT NULL,
+            embedding vector(%s)
+        )
+    """ % EMBED_DIM if has_vector else """
         CREATE TABLE IF NOT EXISTS doc_chunks (
             id       SERIAL PRIMARY KEY,
             doc_name TEXT NOT NULL,
@@ -254,6 +431,13 @@ def build():
         )
     """)
 
+    # 表已经存在时（上一版只有 tsv 列），CREATE TABLE IF NOT EXISTS 不会加新列，
+    # 所以单独补一条 ALTER。ADD COLUMN IF NOT EXISTS 是幂等的，跑多少次都一样。
+    if has_vector:
+        db.execute(
+            f"ALTER TABLE doc_chunks ADD COLUMN IF NOT EXISTS embedding vector({EMBED_DIM})"
+        )
+
     # ---- 建索引 ----
     # GIN 是 Postgres 里专门给"一个值里包含多个元素"的列用的索引类型，
     # tsvector 正好是这种（一行里装着几十个词）。
@@ -261,13 +445,27 @@ def build():
     # IF NOT EXISTS：重复执行不会报错。
     db.execute("CREATE INDEX IF NOT EXISTS idx_doc_chunks_tsv ON doc_chunks USING GIN (tsv)")
 
+    # HNSW 是"近似最近邻"的图索引：不用把每个向量都算一遍距离，
+    # 沿着图走几步就能找到最接近的那批。数据量大时这是能不能毫秒级返回的关键。
+    # 现在只有几十块，全表扫描也很快，但先把索引建好，
+    # 将来文档涨到几万块时不用回头改代码。
+    # vector_cosine_ops 表示"按余弦距离排序"——文本相似度最常用的度量。
+    if has_vector:
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_doc_chunks_embedding "
+            "ON doc_chunks USING hnsw (embedding vector_cosine_ops)"
+        )
+
     # ---- 清空旧数据 ----
     # 不带 WHERE 的 DELETE 就是清空整表。
     # 必须清空，否则重复运行会把同样的内容插两遍，检索结果里全是重复块。
     db.execute("DELETE FROM doc_chunks")
 
-    # ---- 逐份文档切块入库 ----
-    total = 0
+    # ---- 逐份文档切块 ----
+    # 先把所有块收进内存，再"一次性"编码，最后统一入库。
+    # 为什么不是边切边编码：模型对一批文本编码时能吃到批处理的好处，
+    # 一条一条喂要慢好几倍。知识库只有几十块，占的内存可以忽略。
+    rows = []
 
     # KB_DIR.glob("*.md")：列出目录下所有 .md 文件。
     # sorted(...)：排序。为什么排序？让每次运行的处理顺序一致，
@@ -293,47 +491,64 @@ def build():
         # enumerate(chunks) 同时拿到"下标 i"和"内容 content"，
         # i 就是要存进 seq 字段的顺序号。
         for i, content in enumerate(chunks):
-            # 参数化查询：SQL 里写 %s 占位，真实值通过第二个参数传进去。
-            # 为什么不用字符串拼接：
-            #   ① 拼接会把内容里的单引号当成 SQL 语法，直接报错或者被注入；
-            #   ② 用 %s 时驱动会自动做转义，安全。
-            #
-            # VALUES 里最后一个是 to_tsvector('simple', %s)：
-            #   to_tsvector 是 Postgres 的函数，把一段文本转成"词 + 位置"的结构。
-            #   'simple' 是分词配置名，含义是：只按空白/标点切，不做词干还原、不去停用词。
-            #   我们传进去的已经是 bigram 串（词之间是空格），
-            #   所以 'simple' 正好把它切成一个个字组——这就是两边要配合的地方。
-            #
-            # 注意这里给索引喂的是「标题 + 正文」，而 content 列存的只有正文：
-            #   索引决定"能不能被搜到"，正文决定"模型看到什么"。
-            #   两件事可以不一样——标题参与召回，但不必重复出现在每一块正文里，
-            #   否则模型会看到十几次一样的标题，白花 token。
+            # 关键词和向量都喂「标题 + 正文」：
+            #   单独一块正文里往往没有"流程""手册"这些主题词，
+            #   标题补上之后，问"面试流程"才可能命中《招聘流程说明》里的段落。
+            rows.append((path.name, i, content, f"{title} {content}"))
+
+        print(f"  {path.name}: {len(chunks)} 块")
+
+    # ---- 编码 ----
+    # 这里是唯一"慢"的一步（几十块大概几百毫秒），属于离线成本。
+    vectors = None
+    if has_vector:
+        vectors = embed([row[3] for row in rows])
+        if vectors is not None:
+            print(f"已生成向量：{len(vectors)} 条（{EMBED_MODEL} / {EMBED_DIM} 维）")
+
+    # ---- 入库 ----
+    for index, (doc_name, seq, content, index_text) in enumerate(rows):
+        # 参数化查询：SQL 里写 %s 占位，真实值通过第二个参数传进去。
+        # 为什么不用字符串拼接：
+        #   ① 拼接会把内容里的单引号当成 SQL 语法，直接报错或者被注入；
+        #   ② 用 %s 时驱动会自动做转义，安全。
+        #
+        # VALUES 里的 to_tsvector('simple', %s)：
+        #   to_tsvector 是 Postgres 的函数，把一段文本转成"词 + 位置"的结构。
+        #   'simple' 是分词配置名，含义是：只按空白/标点切，不做词干还原、不去停用词。
+        #   我们传进去的已经是 bigram 串（词之间是空格），
+        #   所以 'simple' 正好把它切成一个个字组——这就是两边要配合的地方。
+        #
+        # 注意这里给索引喂的是「标题 + 正文」，而 content 列存的只有正文：
+        #   索引决定"能不能被搜到"，正文决定"模型看到什么"。
+        #   两件事可以不一样——标题参与召回，但不必重复出现在每一块正文里，
+        #   否则模型会看到十几次一样的标题，白花 token。
+        if vectors is not None:
+            db.execute(
+                "INSERT INTO doc_chunks (doc_name, seq, content, tsv, embedding) "
+                "VALUES (%s, %s, %s, to_tsvector('simple', %s), %s::vector)",
+                (
+                    doc_name, seq, content, bigrams(index_text),
+                    vector_literal(vectors[index]),
+                ),
+            )
+        else:
             db.execute(
                 "INSERT INTO doc_chunks (doc_name, seq, content, tsv) "
                 "VALUES (%s, %s, %s, to_tsvector('simple', %s))",
-                (path.name, i, content, bigrams(f"{title} {content}")),
+                (doc_name, seq, content, bigrams(index_text)),
             )
 
-        total += len(chunks)
-        print(f"  {path.name}: {len(chunks)} 块")
+    print(f"共 {len(rows)} 块，已建索引")
+    if vectors is None:
+        print("（本次没有生成向量，检索将只走关键词）")
 
-    print(f"共 {total} 块，已建索引")
 
-
-def search(question, k=TOP_K):
+def _keyword_search(question, limit):
     """
-    检索：给一个问题，返回最相关的 k 段。
+    关键词检索（原来的那一路）：二元字组 → tsquery → 按命中词数排序。
 
-    参数：
-      question  用户的原始问题（自然语言，比如"年假有几天"）
-      k         取几段（默认 TOP_K = 3）
-
-    返回：
-      [{'doc_name': ..., 'content': ..., 'score': ..., 'hits': ...}, ...]
-      —— db.query 用的是 dict_row，所以每一行是"列名 → 值"的字典，不是元组。
-
-    整条链路：
-      问题 → bigrams()（和建索引时同一套切法）→ 拼成 tsquery → SQL 匹配 + 排序 → 取前 k 段
+    返回数据库原始行（含 id / score / hits），融合时要靠 id 去重。
     """
     # ① 把问题也切成二元字组。
     #    .split() 按空格拆回列表，因为我们后面要逐个字组用。
@@ -362,7 +577,7 @@ def search(question, k=TOP_K):
 
     # ④ 执行查询。下面这段 SQL 逐行解释：
     #
-    #   SELECT doc_name, content,              ← 要返回的列（原文，给模型看）
+    #   SELECT id, doc_name, content,          ← 要返回的列（原文，给模型看）
     #          ts_rank(tsv, q) AS score,       ← 词频打分，起个名字叫 score
     #          (SELECT count(*) ...) AS hits   ← 括号里是一个子查询：数这一块命中了几个查询词
     #   FROM doc_chunks, to_tsquery('simple', %s) AS q
@@ -375,7 +590,7 @@ def search(question, k=TOP_K):
     #            原因：命中数和分数完全相同的几条，数据库返回顺序是**不确定**的，
     #            同一次代码两次运行可能给出不同顺序，调试时会以为"结果变了"。
     #            加一个唯一且稳定的列兜底，同样的输入就永远得到同样的输出（可复现）。
-    #   LIMIT %s                                ← 只要前 k 条
+    #   LIMIT %s                                ← 只要前 limit 条
     #
     # 关于 ORDER BY 里的两列：
     #   ts_rank 只看词频、没有 IDF，不知道"面试"这种到处出现的词其实没什么区分度。
@@ -387,9 +602,9 @@ def search(question, k=TOP_K):
     #   %s 传进来的是 Python 的 list，驱动会转成 Postgres 数组；
     #   ::text[] 是显式声明"这是个文本数组"；
     #   unnest 把数组"摊平"成多行，于是就能一行一行数：有几个字组出现在这行的 tsv 里。
-    return db.query(
+    rows = db.query(
         """
-        SELECT doc_name, content,
+        SELECT id, doc_name, content,
                ts_rank(tsv, q) AS score,
                (SELECT count(*) FROM unnest(%s::text[]) AS g
                  WHERE tsv @@ to_tsquery('simple', g)) AS hits
@@ -398,8 +613,102 @@ def search(question, k=TOP_K):
         ORDER BY hits DESC, score DESC, id ASC
         LIMIT %s
         """,
-        (grams, tsquery_text, k),
+        (grams, tsquery_text, limit),
     )
+    for row in rows:
+        row["_source"] = "keyword"
+    return rows
+
+
+# 向量那一路出错时只提示一次。
+# 为什么不在每次检索都打印：一个配置问题会在每个请求里刷一行日志，
+# 真正有价值的报错会被淹掉。
+_vector_warned = False
+
+
+def _vector_search(question, limit):
+    """
+    向量检索：把问题编码成向量，按余弦距离找最近的 limit 块。
+
+    返回 None 表示"这一路不可用"（没装模型 / 没装扩展 / 表里没有向量），
+    调用方会退回到纯关键词检索，而不是把整个搜索搞挂。
+    """
+    global _vector_warned
+
+    vectors = embed([question])
+    if vectors is None:
+        return None
+
+    try:
+        # 写成子查询是为了只算一次距离：如果 WHERE 和 ORDER BY 各写一遍
+        # `embedding <=> ...`，查询计划不保证复用，等于每行算两次。
+        rows = db.query(
+            """
+            SELECT id, doc_name, content
+            FROM (
+                SELECT id, doc_name, content,
+                       embedding <=> %s::vector AS dist
+                FROM doc_chunks
+                WHERE embedding IS NOT NULL
+            ) AS scored
+            WHERE dist <= %s
+            ORDER BY dist
+            LIMIT %s
+            """,
+            (vector_literal(vectors[0]), VECTOR_MAX_DISTANCE, limit),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if not _vector_warned:
+            _vector_warned = True
+            print(f"[kb] 向量检索不可用，退回关键词模式：{exc}")
+        return None
+
+    for rank, row in enumerate(rows):
+        row["hits"] = 0
+        # 保留一个"排名分"：1/(rrf_k+名次)。融合时如果只有向量一路能用，
+        # 就靠它排序；两路都在时会被 rrf_fuse 重新计算。
+        row["score"] = 1.0 / (RRF_K + rank + 1)
+        row["_source"] = "vector"
+    return rows
+
+
+def search(question, k=TOP_K):
+    """
+    检索：给一个问题，返回最相关的 k 段。
+
+    参数：
+      question  用户的原始问题（自然语言，比如"年假有几天"）
+      k         取几段（默认 TOP_K = 3）
+
+    返回：
+      [{'doc_name': ..., 'content': ..., 'score': ..., 'hits': ...}, ...]
+      —— db.query 用的是 dict_row，所以每一行是"列名 → 值"的字典，不是元组。
+      score 现在是 RRF 融合分（越大越相关），hits 是关键词命中的字组数。
+
+    整条链路：
+      问题 ─┬→ 二元字组 → tsquery → 关键词召回 top-20 ─┐
+            └→ 向量模型 → 余弦距离 → 语义召回 top-20 ─┴→ RRF 融合 → top-k
+
+    为什么两路都要：
+      关键词擅长"专有名词、编号、明确词"（"年假""报销标准"），
+      向量擅长"换个说法"（"休假能休多久"）。任何一路单独用都有明显盲区，
+      两路互补比单路稳，而且 RRF 不需要调权重。
+    """
+    # 两路各自多召回一些，交给融合去排序。
+    # 融合后再截到 k：如果先截 k 再融合，两路各自的第一名可能都不是最终答案。
+    keyword_rows = _keyword_search(question, CANDIDATE_POOL)
+
+    # 向量这路是增强项：模型没下载下来 / 扩展没装 / 没有向量，就返回 None。
+    vector_rows = _vector_search(question, CANDIDATE_POOL)
+
+    if vector_rows is None:
+        # 退回旧行为：关键词排好序，直接取前 k。
+        # 这条分支必须和改造前完全一致，否则"模型没装"的环境会悄悄变差。
+        return keyword_rows[:k]
+
+    # 两路融合。注意 keyword_rows 可能为空（用户问法和原文没有任何共同字组），
+    # 这时融合结果就是向量那一路——这正是加向量检索要解决的场景。
+    return rrf_fuse([keyword_rows, vector_rows], k=k)
 
 
 # ---------------- 手动运行时的演示 ----------------
@@ -411,7 +720,7 @@ if __name__ == "__main__":
 
     # 四条演示问题，覆盖三种情况：
     #   能准确命中的（年假）、多关键词同现的（加班算钱）、
-    #   语义跨度大的（面试几轮——预期排序不佳，用来暴露关键词检索的上限）
+    #   语义跨度大的（面试几轮——关键词命中不了，靠向量那路召回）
     for q in ["年假有几天", "加班怎么算钱", "面试一共几轮", "试用期多久"]:
         print(f"\n问题：{q}")
         hits = search(q)

@@ -1,7 +1,460 @@
 [
-    {"name":"张三", "degree":"本科","years":3,"address":"北京","applied_at":"2025-03-05"},
-    {"name":"李四", "degree":"硕士","years":2,"address":"上海","applied_at":"2025-03-01"},
-    {"name":"王五", "degree":"大专","years":1,"address":"北京","applied_at":"2025-03-09"},
-    {"name":"赵六", "degree":"本科","years":3,"address":"上海","applied_at":"2025-03-03"},
-    {"name":"孙七", "degree":"本科","years":2,"address":"北京","applied_at":"2025-03-07"}
+  {
+    "name": "陈嘉禾",
+    "city": "上海",
+    "degree": "本科",
+    "school": "上海大学",
+    "major": "计算机科学与技术",
+    "graduation_year": 2027,
+    "years": 0,
+    "job_status": "在校",
+    "expected_role": "AI 应用开发实习生",
+    "available_days": 4,
+    "available_months": 6,
+    "skills": ["Python", "SQL", "Git", "pandas", "REST API", "大模型 API"],
+    "applied_at": "2026-11-18",
+    "source": "校招官网",
+    "resume_file": "resume_texts/01_陈嘉禾.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "上海云栖信息科技有限公司",
+          "title": "数据开发实习生",
+          "start": "2026.07",
+          "end": "2026.09",
+          "desc": "用 Python 清洗约 3 万条订单数据，产出每周经营看板；把一个手工统计流程从 2 小时压到 5 分钟。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "校园二手交易平台",
+          "role": "后端开发",
+          "desc": "FastAPI + SQLite 实现商品发布、关键词搜索、订单状态流转；接入大模型 API 自动生成商品描述，QPS 约 20。"
+        }
+      ],
+      "self_intro": "计算机专业大三在读，写过 3 个 Python 项目，能独立读接口文档。每周可到岗 4 天，可连续实习 6 个月。",
+      "expected_salary": "250 元/天"
+    }
+  },
+  {
+    "name": "林知远",
+    "city": "上海",
+    "degree": "硕士",
+    "school": "同济大学",
+    "major": "软件工程",
+    "graduation_year": 2027,
+    "years": 0,
+    "job_status": "在校",
+    "expected_role": "AI 应用开发实习生",
+    "available_days": 5,
+    "available_months": 8,
+    "skills": ["Python", "FastAPI", "PostgreSQL", "Redis", "Docker", "大模型 API", "RAG"],
+    "applied_at": "2026-11-20",
+    "source": "员工内推",
+    "resume_file": "resume_texts/02_林知远.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "上海某 AI 创业公司（20 人左右）",
+          "title": "算法工程实习生",
+          "start": "2026.06",
+          "end": "2026.10",
+          "desc": "负责企业知识库问答的检索链路：文档切块、关键词召回、拼接 prompt 调 DeepSeek 接口，回答准确率从 62% 提到 81%。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "企业知识库问答系统",
+          "role": "独立开发",
+          "desc": "FastAPI 提供问答接口，PostgreSQL + pgvector 做向量检索，Redis 缓存高频问题，Docker 一键启动。"
+        }
+      ],
+      "self_intro": "软件工程研二，研究方向是检索增强生成。每周可实习 5 天，可连续实习 8 个月。",
+      "expected_salary": "300 元/天"
+    }
+  },
+  {
+    "name": "唐思齐",
+    "city": "上海",
+    "degree": "本科",
+    "school": "上海电力大学",
+    "major": "数据科学与大数据技术",
+    "graduation_year": 2027,
+    "years": 0,
+    "job_status": "在校",
+    "expected_role": "数据分析 / AI 应用开发实习生",
+    "available_days": 4,
+    "available_months": 6,
+    "skills": ["Python", "pandas", "Excel", "SQL", "REST API", "matplotlib"],
+    "applied_at": "2026-11-22",
+    "source": "校园双选会",
+    "resume_file": "resume_texts/03_唐思齐.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "上海某电商公司",
+          "title": "数据分析实习生",
+          "start": "2026.07",
+          "end": "2026.09",
+          "desc": "用 pandas 处理日订单数据，做用户复购分层；用 requests 拉取第三方物流接口数据，整理成 Excel 周报。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "城市共享单车骑行数据分析",
+          "role": "组长（3 人）",
+          "desc": "清洗 20 万条骑行记录，分析早晚高峰热点区域，输出可视化报告，课程评分 A。"
+        }
+      ],
+      "self_intro": "数据科学专业大三，Python 和 Excel 都能上手，做事细致。每周可到岗 4 天，可实习 6 个月。",
+      "expected_salary": "200 元/天"
+    }
+  },
+  {
+    "name": "周雨桐",
+    "city": "上海",
+    "degree": "本科",
+    "school": "华东理工大学",
+    "major": "信息管理与信息系统",
+    "graduation_year": 2027,
+    "years": 0,
+    "job_status": "在校",
+    "expected_role": "AI 应用开发实习生",
+    "available_days": 3,
+    "available_months": 4,
+    "skills": ["Python", "Excel", "SQL", "requests"],
+    "applied_at": "2026-11-16",
+    "source": "校招官网",
+    "resume_file": "resume_texts/04_周雨桐.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "校学生会信息部",
+          "title": "技术干事",
+          "start": "2025.09",
+          "end": "至今",
+          "desc": "维护学生会报名表与统计脚本，用 Python 做报名数据去重和汇总。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "学生信息管理系统（课程设计）",
+          "role": "独立完成",
+          "desc": "Python + MySQL 实现学生信息的增删改查和简单报表导出。"
+        }
+      ],
+      "self_intro": "信息管理专业大三，正在补 Python 和大模型相关的知识。本学期课程较多，每周可到岗 3 天，可实习 4 个月。",
+      "expected_salary": "180 元/天"
+    }
+  },
+  {
+    "name": "江砚白",
+    "city": "上海",
+    "degree": "本科",
+    "school": "东华大学",
+    "major": "计算机科学与技术",
+    "graduation_year": 2023,
+    "years": 4,
+    "job_status": "在职",
+    "expected_role": "后端开发工程师",
+    "available_days": 0,
+    "available_months": 0,
+    "skills": ["Python", "Go", "FastAPI", "PostgreSQL", "Redis", "Docker", "Kubernetes"],
+    "applied_at": "2026-11-25",
+    "source": "猎头推荐",
+    "resume_file": "resume_texts/05_江砚白.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "上海某 SaaS 公司",
+          "title": "后端开发工程师",
+          "start": "2023.07",
+          "end": "至今",
+          "desc": "负责订单服务与计费模块，FastAPI + PostgreSQL，日均请求 300 万；主导一次慢查询治理，P99 从 1.2s 降到 180ms。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "订单中心重构",
+          "role": "核心开发",
+          "desc": "把单体订单逻辑拆成 3 个服务，用 Redis 做幂等与热点缓存，Kubernetes 滚动发布，线上零回滚。"
+        }
+      ],
+      "self_intro": "4 年后端经验，主要写 Python/Go，做过高并发和数据库优化，希望找后端方向的社招岗位。",
+      "expected_salary": "30-35K"
+    }
+  },
+  {
+    "name": "苏若棠",
+    "city": "上海",
+    "degree": "硕士",
+    "school": "上海交通大学",
+    "major": "计算机技术",
+    "graduation_year": 2022,
+    "years": 5,
+    "job_status": "在职",
+    "expected_role": "后端开发工程师 / 技术专家",
+    "available_days": 0,
+    "available_months": 0,
+    "skills": ["Go", "Java", "MySQL", "Redis", "Kafka", "微服务", "Docker"],
+    "applied_at": "2026-11-27",
+    "source": "猎头推荐",
+    "resume_file": "resume_texts/06_苏若棠.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "上海某支付公司",
+          "title": "后端开发工程师",
+          "start": "2022.07",
+          "end": "2024.08",
+          "desc": "负责清结算服务的 Go 模块，日均处理 80 万笔交易，做过分库分表和幂等设计。"
+        },
+        {
+          "company": "上海某电商平台",
+          "title": "高级后端工程师",
+          "start": "2024.09",
+          "end": "至今",
+          "desc": "负责营销服务，Java + MySQL + Redis + Kafka，支撑大促峰值 1.5 万 QPS。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "大促流量削峰",
+          "role": "技术负责人",
+          "desc": "用 Kafka 做异步下单，Redis 预扣库存，配合限流降级，大促期间零故障。"
+        }
+      ],
+      "self_intro": "5 年后端经验，做过支付和电商，熟悉分布式与高并发，希望在上海找稳定的后端岗位。",
+      "expected_salary": "35-40K"
+    }
+  },
+  {
+    "name": "沈亦舟",
+    "city": "北京",
+    "degree": "本科",
+    "school": "北京邮电大学",
+    "major": "通信工程",
+    "graduation_year": 2026,
+    "years": 0,
+    "job_status": "应届",
+    "expected_role": "AI 应用开发实习生",
+    "available_days": 5,
+    "available_months": 6,
+    "skills": ["Python", "C", "嵌入式", "Linux", "Git"],
+    "applied_at": "2026-11-19",
+    "source": "校招官网",
+    "resume_file": "resume_texts/07_沈亦舟.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "中国移动北京分公司",
+          "title": "网络优化实习生",
+          "start": "2026.07",
+          "end": "2026.09",
+          "desc": "用 Python 脚本处理基站告警日志，做异常时段统计，输出优化建议。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "基于 STM32 的环境监测终端",
+          "role": "嵌入式开发",
+          "desc": "C 语言采集温湿度数据，串口上报到 PC 端 Python 程序并入库。"
+        }
+      ],
+      "self_intro": "通信工程大四，人在北京，每周可实习 5 天，可连续实习 6 个月，愿意学 AI 应用开发。",
+      "expected_salary": "200 元/天"
+    }
+  },
+  {
+    "name": "韩沐辰",
+    "city": "北京",
+    "degree": "硕士",
+    "school": "北京工业大学",
+    "major": "软件工程",
+    "graduation_year": 2024,
+    "years": 2,
+    "job_status": "在职",
+    "expected_role": "Java 后端开发工程师",
+    "available_days": 0,
+    "available_months": 0,
+    "skills": ["Java", "Spring Boot", "MySQL", "Redis", "Git"],
+    "applied_at": "2026-11-21",
+    "source": "BOSS 直聘",
+    "resume_file": "resume_texts/08_韩沐辰.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "北京某企业软件公司",
+          "title": "Java 后端开发",
+          "start": "2024.07",
+          "end": "至今",
+          "desc": "负责内部审批系统的接口开发，Spring Boot + MySQL，做过工作流引擎的二次开发。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "审批流低代码配置",
+          "role": "开发",
+          "desc": "把固定审批链改成可配置的节点表，支持 20 多个业务方自助配置。"
+        }
+      ],
+      "self_intro": "2 年 Java 后端经验，主要做企业信息化系统，目前在北京，考虑上海机会。",
+      "expected_salary": "18-22K"
+    }
+  },
+  {
+    "name": "顾清越",
+    "city": "杭州",
+    "degree": "硕士",
+    "school": "浙江大学",
+    "major": "人工智能",
+    "graduation_year": 2027,
+    "years": 0,
+    "job_status": "在校",
+    "expected_role": "算法 / AI 应用开发实习生",
+    "available_days": 4,
+    "available_months": 12,
+    "skills": ["Python", "PyTorch", "RAG", "大模型 API", "向量数据库", "LangChain"],
+    "applied_at": "2026-11-23",
+    "source": "校招官网",
+    "resume_file": "resume_texts/09_顾清越.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "杭州某云计算公司",
+          "title": "算法实习生",
+          "start": "2026.03",
+          "end": "2026.09",
+          "desc": "做文档问答的召回优化，对比 BM25 与向量召回，把 Top3 命中率从 0.71 提到 0.93。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "基于 LangChain 的论文问答助手",
+          "role": "独立开发",
+          "desc": "PDF 解析 + 切块 + 向量库检索 + 大模型生成，支持引用原文页码。"
+        }
+      ],
+      "self_intro": "人工智能方向研二，做过完整的 RAG 链路。人在杭州，可每周实习 4 天、连续 12 个月。",
+      "expected_salary": "300 元/天"
+    }
+  },
+  {
+    "name": "程屿川",
+    "city": "杭州",
+    "degree": "本科",
+    "school": "杭州电子科技大学",
+    "major": "软件工程",
+    "graduation_year": 2026,
+    "years": 0,
+    "job_status": "应届",
+    "expected_role": "Python 后端开发实习生",
+    "available_days": 5,
+    "available_months": 6,
+    "skills": ["Python", "FastAPI", "PostgreSQL", "Git", "Linux"],
+    "applied_at": "2026-11-24",
+    "source": "校园双选会",
+    "resume_file": "resume_texts/10_程屿川.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "杭州某创业公司",
+          "title": "Python 后端实习生",
+          "start": "2026.07",
+          "end": "2026.10",
+          "desc": "用 FastAPI 写排班与工时统计接口，配合前端联调，负责 6 个接口的开发和文档。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "实习排班系统",
+          "role": "后端负责人",
+          "desc": "FastAPI + PostgreSQL，支持班次冲突校验和工时导出，校内 3 个社团在用。"
+        }
+      ],
+      "self_intro": "软件工程大四，人在杭州，每周可实习 5 天、连续 6 个月，希望找 Python 后端方向。",
+      "expected_salary": "180 元/天"
+    }
+  },
+  {
+    "name": "许明轩",
+    "city": "深圳",
+    "degree": "大专",
+    "school": "深圳职业技术大学",
+    "major": "软件技术",
+    "graduation_year": 2025,
+    "years": 2,
+    "job_status": "在职",
+    "expected_role": "Python 开发工程师",
+    "available_days": 0,
+    "available_months": 0,
+    "skills": ["Python", "Flask", "MySQL", "Git"],
+    "applied_at": "2026-11-17",
+    "source": "BOSS 直聘",
+    "resume_file": "resume_texts/11_许明轩.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "深圳某科技公司",
+          "title": "Python 开发",
+          "start": "2025.07",
+          "end": "至今",
+          "desc": "维护公司内部工单系统的 Flask 接口，写定时任务做数据同步。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "工单自动分派脚本",
+          "role": "独立开发",
+          "desc": "按关键词和区域把工单自动分给对应同事，日均处理 400 单。"
+        }
+      ],
+      "self_intro": "2 年 Python 开发经验，主要做内部系统和脚本，目前在深圳。",
+      "expected_salary": "10-13K"
+    }
+  },
+  {
+    "name": "罗一诺",
+    "city": "深圳",
+    "degree": "本科",
+    "school": "深圳大学",
+    "major": "软件工程",
+    "graduation_year": 2020,
+    "years": 5,
+    "job_status": "在职",
+    "expected_role": "后端开发工程师",
+    "available_days": 0,
+    "available_months": 0,
+    "skills": ["Python", "Go", "MySQL", "Redis", "Kafka", "Docker", "微服务"],
+    "applied_at": "2026-11-28",
+    "source": "猎头推荐",
+    "resume_file": "resume_texts/12_罗一诺.md",
+    "profile": {
+      "experiences": [
+        {
+          "company": "深圳某物流 SaaS 公司",
+          "title": "后端开发工程师",
+          "start": "2020.07",
+          "end": "2023.05",
+          "desc": "负责运单服务，Go + MySQL，日均 120 万单，做过表分区和读写分离。"
+        },
+        {
+          "company": "深圳某互联网公司",
+          "title": "资深后端工程师",
+          "start": "2023.06",
+          "end": "至今",
+          "desc": "负责订单履约链路，Python + Redis + Kafka，主导一次服务拆分。"
+        }
+      ],
+      "projects": [
+        {
+          "name": "履约链路服务化",
+          "role": "技术负责人",
+          "desc": "把单体履约逻辑拆成 4 个微服务，接口耗时下降 40%，故障隔离生效。"
+        }
+      ],
+      "self_intro": "5 年后端经验，长期在深圳，Python/Go 都写，做过物流和电商履约。",
+      "expected_salary": "35-45K"
+    }
+  }
 ]

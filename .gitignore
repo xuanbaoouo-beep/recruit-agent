@@ -1,8 +1,13 @@
 .venv/
 .env
 __pycache__/
+.pytest_cache/
 output/
 logs/
+# 简历解析产物：每次跑 resume_parser.py 都会重新生成，不需要进版本库
+data/resumes_parsed.json
+# 评测报告：每次跑 evals/run_eval.py 都会生成新的时间戳文件
+evals/reports/
 *.pyc
 *.zip
 note.txt
